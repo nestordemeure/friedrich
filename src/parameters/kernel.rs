@@ -134,7 +134,7 @@ pub trait Kernel: Default
 
 /// Provides a rough estimate for the bandwidth.
 ///
-/// Use the mean distance between points as a baseline for the bandwidth.
+/// Uses half of the mean distance between points: a fit that starts with a bandwidth that is too large can mistake the signal for noise.
 /// Returns `None` if all the points are identical, up to rounding errors.
 fn fit_bandwidth_mean<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> Option<f64>
 {
@@ -153,8 +153,8 @@ fn fit_bandwidth_mean<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -
     let nb_samples = training_inputs.nrows();
     let nb_distances = ((nb_samples * nb_samples - nb_samples) / 2) as f64;
 
-    // Mean distance.
-    Some(sum_distances / nb_distances).filter(|&d| d > 1e-14 * training_inputs.amax())
+    // Half of the mean distance.
+    Some(sum_distances / nb_distances).filter(|&d| d > 1e-14 * training_inputs.amax()).map(|d| d / 2.)
 }
 
 /// Outputs the variance of the outputs as a best guess of the amplitude.
@@ -204,14 +204,14 @@ fn fit_input_square<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> 
 
 /// Provides a rough estimate for the bandwidth of each input dimension.
 ///
-/// They are such that the typical scaled distance between two points is close to one.
+/// They are such that the typical scaled distance between two points is close to two.
 fn fit_bandwidth_per_dimension<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> Vec<f64>
 {
     let nb_dimensions = training_inputs.ncols() as f64;
     training_inputs.column_iter()
                    .map(|column| {
                        // The mean squared difference between two values is two times the variance.
-                       if is_constant(&column) { 1. } else { (2. * nb_dimensions * column.variance()).sqrt() }
+                       if is_constant(&column) { 1. } else { (nb_dimensions * column.variance() / 2.).sqrt() }
                    })
                    .collect()
 }
@@ -1027,7 +1027,7 @@ impl Kernel for Exponential
                                                                             training_inputs: &SMatrix<SM>,
                                                                             training_outputs: &SVector<SV>)
     {
-        // Two points at the mean distance have a similarity of exp(-1), the distance is divided by 2l².
+        // Two points at this distance have a similarity of exp(-1), as the kernel divides the distance by 2l².
         self.ls = fit_bandwidth_mean(training_inputs).map_or(self.ls, |distance| (distance / 2.).sqrt());
         self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
