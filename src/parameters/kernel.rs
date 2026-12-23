@@ -888,12 +888,8 @@ impl Kernel for Matern2
         let l = self.ls.abs();
         // Compute gradient.
         let distance = (x1 - x2).norm();
-        let x = (5f64).sqrt() * distance / self.ls;
-        let grad_ls = self.ls.signum()
-                      * ampl
-                      * ((2. * l / 3. + 1.)
-                         + distance * 5f64.sqrt() * ((l.powi(2) / 3. + l + 1.) / l.powi(2)))
-                      * (-x).exp();
+        let x = (5f64).sqrt() * distance / l;
+        let grad_ls = ampl * x.powi(2) * (1f64 + x) * (-x).exp() / (3f64 * self.ls);
         let grad_ampl =
             self.ampl.signum() * (1f64 + x + (5f64 * distance * distance) / (3f64 * l * l)) * (-x).exp();
         vec![grad_ls, grad_ampl]
@@ -1153,5 +1149,108 @@ impl Kernel for RationalQuadratic
     {
         self.alpha = parameters[0];
         self.ls = parameters[1];
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+    use nalgebra::RowDVector;
+
+    /// Compares the gradient of a kernel with central differences.
+    fn check_gradient<K: Kernel>(name: &str, mut kernel: K)
+    {
+        let step = 1e-5;
+        let parameters = kernel.get_parameters();
+        assert_eq!(parameters.len(), kernel.nb_parameters(), "{name}: wrong number of parameters");
+
+        // The dot products stay positive to keep the polynomial kernel defined.
+        let x1 = RowDVector::from_vec(vec![0.5, 1.0]);
+        for offset in [0.0, 0.5, 1.0, 2.0]
+        {
+            let x2 = RowDVector::from_vec(vec![0.5 + offset, 1.0]);
+            let gradient = kernel.gradient(&x1, &x2);
+            assert_eq!(gradient.len(), parameters.len(), "{name}: wrong gradient size");
+
+            for (p, &grad) in gradient.iter().enumerate()
+            {
+                let mut shifted = parameters.clone();
+                shifted[p] = parameters[p] + step;
+                kernel.set_parameters(&shifted);
+                let above = kernel.kernel(&x1, &x2);
+                shifted[p] = parameters[p] - step;
+                kernel.set_parameters(&shifted);
+                let below = kernel.kernel(&x1, &x2);
+                kernel.set_parameters(&parameters);
+
+                let expected = (above - below) / (2. * step);
+                assert!((grad - expected).abs() < 1e-6,
+                        "{name}: parameter {p} at distance {offset}: gradient {grad}, expected {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn linear_gradient()
+    {
+        check_gradient("Linear", Linear::new(0.7));
+    }
+
+    #[test]
+    fn polynomial_gradient()
+    {
+        check_gradient("Polynomial", Polynomial::new(0.8, 0.6, 1.7));
+    }
+
+    // The optimizer can make the length scale and the amplitude negative.
+    #[test]
+    fn squared_exp_gradient()
+    {
+        check_gradient("SquaredExp", SquaredExp::new(1.3, 0.7));
+        check_gradient("SquaredExp", SquaredExp::new(-1.3, -0.7));
+    }
+
+    #[test]
+    fn exponential_gradient()
+    {
+        check_gradient("Exponential", Exponential::new(1.3, 0.7));
+        check_gradient("Exponential", Exponential::new(-1.3, -0.7));
+    }
+
+    #[test]
+    fn matern1_gradient()
+    {
+        check_gradient("Matern1", Matern1::new(1.3, 0.7));
+        check_gradient("Matern1", Matern1::new(-1.3, -0.7));
+    }
+
+    #[test]
+    fn matern2_gradient()
+    {
+        check_gradient("Matern2", Matern2::new(1.3, 0.7));
+        check_gradient("Matern2", Matern2::new(-1.3, -0.7));
+    }
+
+    #[test]
+    fn hyper_tan_gradient()
+    {
+        check_gradient("HyperTan", HyperTan::new(0.4, 0.3));
+    }
+
+    #[test]
+    fn rational_quadratic_gradient()
+    {
+        check_gradient("RationalQuadratic", RationalQuadratic::new(1.4, 0.7));
+        check_gradient("RationalQuadratic", RationalQuadratic::new(1.4, -0.7));
+    }
+
+    #[test]
+    fn combined_kernels_gradient()
+    {
+        let k1 = KernelArith(SquaredExp::new(1.3, 0.7));
+        let k2 = KernelArith(Matern2::new(0.9, 1.2));
+        check_gradient("KernelSum", k1 + k2);
+        check_gradient("KernelProd", k1 * k2);
     }
 }

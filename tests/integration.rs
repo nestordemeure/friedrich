@@ -117,3 +117,19 @@ fn adding_samples_moves_prediction()
     assert!((mean_after - 10.0).abs() < (mean_before - 10.0).abs(),
             "prediction should move toward new observation: before={mean_before}, after={mean_after}");
 }
+
+#[test]
+fn matern2_fit_recovers_sine()
+{
+    let inputs: Vec<Vec<f64>> = (0..40).map(|i| vec![i as f64 * 0.25]).collect();
+    let outputs: Vec<f64> = inputs.iter().map(|x| x[0].sin()).collect();
+    let gp = GaussianProcess::builder(inputs, outputs).set_kernel(friedrich::kernel::Matern2::new(1.0, 1.0))
+                                                      .set_noise(0.1)
+                                                      .fit_kernel()
+                                                      .train();
+
+    let prediction: f64 = gp.predict(&vec![1.1]);
+    let expected = 1.1f64.sin();
+    assert!((prediction - expected).abs() < 0.05, "expected ≈ {expected}, got {prediction}");
+    assert!(gp.kernel.ls < 100.0, "the length scale diverged: {}", gp.kernel.ls);
+}
