@@ -488,3 +488,23 @@ fn fits_do_not_depend_on_the_scale_of_the_data()
         }
     }
 }
+
+#[test]
+fn a_fit_never_reduces_the_likelihood()
+{
+    use friedrich::kernel::Periodic;
+    // The likelihood changes quickly with the period, large steps go past the best one.
+    let inputs: Vec<Vec<f64>> = (0..45).map(|i| vec![(i * 17 % 45) as f64 * 0.1]).collect();
+    let outputs: Vec<f64> = inputs.iter().map(|x| (std::f64::consts::PI * x[0]).sin()).collect();
+    for (max_iter, convergence_fraction) in [(3, 0.05), (30, 0.0), (300, 0.0)]
+    {
+        let mut gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(Periodic::new(1.0,
+                                                                                                        2.0,
+                                                                                                        1.0))
+                                                                              .set_noise(0.1)
+                                                                              .train();
+        let before = gp.likelihood();
+        gp.fit_parameters(false, true, max_iter, convergence_fraction, chrono::Duration::seconds(60));
+        assert!(gp.likelihood() >= before, "{max_iter} steps: from {before} to {}", gp.likelihood());
+    }
+}

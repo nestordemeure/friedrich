@@ -61,6 +61,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     ///
     /// If the kernel is scalable, the kernel and the noise are rescaled at each step using the optimal magnitude.
     /// Otherwise, the `noise` parameter is fitted in log-scale as its magnitude matters more than its precise value.
+    ///
+    /// The model ends with the parameters that had the best likelihood, even after an error.
     pub(super) fn optimize_parameters(&mut self,
                                       max_iter: usize,
                                       convergence_fraction: f64,
@@ -90,6 +92,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         }
         let mut mean_grad = vec![0.; parameters.len()];
         let mut var_grad = vec![0.; parameters.len()];
+
+        // The descent is not monotonic, thus we keep the best model.
+        let mut best_likelihood = self.likelihood();
+        let mut best_parameters = self.kernel.get_parameters();
+        let mut best_noise = self.noise;
+        let mut best_cholesky = self.covmat_cholesky.clone();
+        let mut result = Ok(());
 
         let time_start = Utc::now();
         for i in 1..=max_iter
@@ -129,9 +138,6 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                 parameters[p] += delta * magnitude;
             }
 
-            let previous_parameters = self.kernel.get_parameters();
-            let previous_noise = self.noise;
-
             // Sets parameters.
             self.kernel.set_parameters(&parameters[..noise_index]);
             if is_scalable
@@ -146,12 +152,18 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             }
 
             // Fits model.
-            if let Err(error) = self.retrain()
+            result = self.retrain();
+            if result.is_err()
             {
-                // Goes back to the last parameters that worked.
-                self.kernel.set_parameters(&previous_parameters);
-                self.noise = previous_noise;
-                return Err(error);
+                break;
+            }
+            let likelihood = self.likelihood();
+            if likelihood > best_likelihood
+            {
+                best_likelihood = likelihood;
+                best_parameters = self.kernel.get_parameters();
+                best_noise = self.noise;
+                best_cholesky.clone_from(&self.covmat_cholesky);
             }
 
             if (!had_significant_progress) || (Utc::now().signed_duration_since(time_start) > max_time)
@@ -160,6 +172,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             };
         }
 
-        Ok(())
+        self.kernel.set_parameters(&best_parameters);
+        self.noise = best_noise;
+        self.covmat_cholesky = best_cholesky;
+        result
     }
 }

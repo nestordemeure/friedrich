@@ -411,7 +411,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
     /// Same as [`GaussianProcess::fit_parameters`] but returns an error if the Cholesky decomposition fails.
     ///
-    /// After an error, the model keeps the last parameters that worked and stays usable.
+    /// After an error, the model keeps the best parameters that were found and stays usable.
     pub fn try_fit_parameters(&mut self,
                               fit_prior: bool,
                               fit_kernel: bool,
