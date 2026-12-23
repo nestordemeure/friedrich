@@ -985,3 +985,50 @@ fn some_parameters_can_change_sign()
         }
     }
 }
+
+#[test]
+fn fit_recovers_from_a_noise_that_is_too_small()
+{
+    use friedrich::kernel::{Linear, Polynomial};
+    use friedrich::prior::{Prior, ZeroPrior};
+    let max_time = chrono::Duration::seconds(60);
+    let inputs: Vec<_> = (0..30).map(|i| vec![-2. + 4. * i as f64 / 29.]).collect();
+    let outputs: Vec<_> = inputs.iter().map(|x| x[0] * x[0]).collect();
+    for noise in [1e-7, 4e-7, 1e-5]
+    {
+        let prior = <ZeroPrior as Prior>::default(1);
+        let mut gp = GaussianProcess::new(prior, Linear::new(2.), noise, inputs.clone(), outputs.clone());
+        gp.fit_parameters(false, true, 100, 0.01, max_time);
+        assert!(gp.likelihood() > -60., "from a noise of {noise}: {}", gp.likelihood());
+    }
+
+    // The first fit gives a very small noise, as the kernel is perfect for the first samples.
+    let exact: Vec<_> = inputs.iter().map(|x| 2. * x[0] + 1.).collect();
+    let mut linear = GaussianProcess::builder(inputs.clone(), exact.clone()).set_kernel(Linear::default())
+                                                                            .fit_kernel()
+                                                                            .train();
+    linear.add_samples(&inputs, &outputs);
+    linear.fit_parameters(false, true, 100, 0.01, max_time);
+    assert!(linear.noise() > 0.1, "noise: {}", linear.noise());
+    let mut polynomial = GaussianProcess::builder(inputs.clone(), exact).set_kernel(Polynomial::default())
+                                                                        .fit_kernel()
+                                                                        .train();
+    polynomial.add_samples(&inputs, &outputs);
+    polynomial.fit_parameters(false, true, 100, 0.01, max_time);
+    assert!(polynomial.noise() > 0.1, "noise: {}", polynomial.noise());
+}
+
+#[test]
+fn negative_zero_is_a_zero()
+{
+    let (inputs, outputs) = make_noisy_sine();
+    let fit = |ampl: f64| {
+        let mut gp =
+            GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(Gaussian::new(1., ampl))
+                                                                     .set_noise(0.1)
+                                                                     .train();
+        gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+        gp.likelihood()
+    };
+    assert_eq!(fit(-0.), fit(0.));
+}

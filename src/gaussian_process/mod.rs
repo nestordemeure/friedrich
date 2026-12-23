@@ -649,6 +649,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// The noise and the kernel parameters are fitted by maximizing the [likelihood](GaussianProcess::likelihood), which never decreases.
     /// The fit runs for a maximum of `max_iter` iterations and stops prematurely if the next one should improve the log-likelihood by less than `tolerance`
     /// or if it runs for more than `max_time`.
+    /// It also stops if it cannot find better parameters.
     ///
     /// The fit does not modify a noise of zero, and does not change the sign of a parameter (a zero can only increase) unless [`Kernel::can_change_sign`] allows it.
     /// It finds a local optimum, which depends on the initial parameters.

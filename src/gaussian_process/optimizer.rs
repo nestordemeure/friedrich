@@ -13,7 +13,7 @@ use chrono::{Duration, Utc};
 use nalgebra::{DMatrix, DVector};
 
 use super::GaussianProcess;
-use crate::algebra::CholeskyError;
+use crate::algebra::{output_variance, CholeskyError};
 use crate::parameters::{kernel::Kernel, prior::Prior};
 
 /// Computes the step that maximizes a quadratic approximation of the likelihood, reduced by a damping.
@@ -139,7 +139,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let noise_variance = self.noise.powi(2) + minimum_noise.powi(2);
         let outputs = self.training_outputs.as_vector();
         let alpha = self.covmat_cholesky.solve(&outputs);
-        noise_variance * alpha.norm_squared() <= 1.000001 * outputs.dot(&alpha)
+        // Both sides are equal for some valid kernels, the margin is for the rounding errors.
+        noise_variance * alpha.norm_squared() <= 1.5 * outputs.dot(&alpha)
     }
 
     /// Switches to new parameters, the last one is the noise, if they improve the likelihood.
@@ -148,11 +149,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         let previous_parameters = self.get_all_parameters();
         let previous_cholesky = self.covmat_cholesky.clone();
+        let was_valid = self.is_covariance_valid();
         let noise_index = self.kernel.nb_parameters();
 
         self.kernel.set_parameters(&new_parameters[..noise_index]);
         self.noise = new_parameters[noise_index];
-        let is_usable = self.retrain().is_ok() && self.is_covariance_valid();
+        let is_usable = self.retrain().is_ok() && (!was_valid || self.is_covariance_valid());
         let new_likelihood = is_usable.then(|| self.likelihood()).filter(|&l| l > likelihood);
         if new_likelihood.is_none()
         {
@@ -194,7 +196,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Fits the parameters of the kernel and the noise.
     ///
     /// Runs for a maximum of `max_iter` iterations, each one tests new parameters.
-    /// Stops prematurely if a step is expected to improve the log-likelihood by less than `tolerance`, or if the runtime exceeds `max_time`.
+    /// Stops prematurely if a step is expected to improve the log-likelihood by less than `tolerance`, if no step improves it, or if the runtime exceeds `max_time`.
     ///
     /// A noise of zero is not modified.
     ///
@@ -213,8 +215,26 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         }
         let time_start = Utc::now();
 
+        // The sign of a negative zero has no meaning.
+        let start: Vec<_> = self.kernel.get_parameters().iter().map(|p| p + 0.).collect();
+        self.kernel.set_parameters(&start);
+
         let mut likelihood = self.rescale_covariance(self.likelihood());
         let mut parameters = self.get_all_parameters();
+        let noise_index = parameters.len() - 1;
+        let largest_variance =
+            self.covmat_cholesky.l().row_iter().map(|row| row.norm_squared()).fold(0., f64::max);
+        if self.noise > 0. && self.noise * self.noise < 1e-10 * largest_variance
+        {
+            // The steps cannot escape from a noise that is so small that rounding errors dominate.
+            let mut new_parameters = parameters.clone();
+            new_parameters[noise_index] = 0.1 * output_variance(&self.training_outputs.as_vector()).sqrt();
+            if let Some(new_likelihood) = self.try_improve(&new_parameters, likelihood)
+            {
+                likelihood = new_likelihood;
+                parameters = new_parameters;
+            }
+        }
         let (mut gradient, mut curvature, mut scales) = self.likelihood_derivatives(&parameters);
 
         // Maximum change of a parameter, reduced after a failure and increased after a success.
