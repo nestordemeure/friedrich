@@ -136,6 +136,20 @@ fn distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(x1: &S
     }
 }
 
+/// Mean of the squared outputs, a guess of the amplitude for the kernels that also model the mean of the data.
+/// Returns `None` if all the outputs are zero.
+fn fit_amplitude_square<S: Storage<f64, Dyn, U1>>(training_outputs: &SVector<S>) -> Option<f64>
+{
+    Some(training_outputs.norm_squared() / training_outputs.nrows() as f64).filter(|&v| v > 0.)
+}
+
+/// Mean of the squared norm of the inputs.
+/// Returns `None` if all the inputs are zero.
+fn fit_input_square<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> Option<f64>
+{
+    Some(training_inputs.norm_squared() / training_inputs.nrows() as f64).filter(|&v| v > 0.)
+}
+
 //---------------------------------------------------------------------------------------
 // KERNEL COMBINAISON
 
@@ -355,6 +369,8 @@ impl<T: Kernel, U: Kernel> Mul<KernelArith<T>> for KernelArith<U>
 /// The Linear Kernel.
 ///
 /// k(x,y) = x^Ty + c
+///
+/// It expects slopes that are close to one. Use a [`Polynomial`] kernel with `d = 1` to also fit the scale of the slope.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Linear
@@ -417,6 +433,13 @@ impl Kernel for Linear
     {
         self.c = parameters[0];
     }
+
+    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                            _training_inputs: &SMatrix<SM>,
+                                                                            training_outputs: &SVector<SV>)
+    {
+        self.c = fit_amplitude_square(training_outputs).unwrap_or(self.c);
+    }
 }
 
 //-----------------------------------------------
@@ -424,6 +447,8 @@ impl Kernel for Linear
 /// The Polynomial Kernel.
 ///
 /// k(x,y) = (αx^Ty + c)^d
+///
+/// `d` is not modified when the parameters are fitted, as the kernel is only valid in general if `d` is an integer.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Polynomial
@@ -463,7 +488,7 @@ impl Kernel for Polynomial
 {
     fn nb_parameters(&self) -> usize
     {
-        3
+        2
     }
 
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -484,22 +509,31 @@ impl Kernel for Polynomial
 
         let grad_c = self.d * inner_term.powf(self.d - 1.);
         let grad_alpha = x * grad_c;
-        // The limit is zero when the inner term goes to zero, there is no derivative below it.
-        let grad_d = if inner_term > 0. { inner_term.ln() * inner_term.powf(self.d) } else { 0. };
 
-        vec![grad_alpha, grad_c, grad_d]
+        vec![grad_alpha, grad_c]
     }
 
     fn get_parameters(&self) -> Vec<f64>
     {
-        vec![self.alpha, self.c, self.d]
+        vec![self.alpha, self.c]
     }
 
     fn set_parameters(&mut self, parameters: &[f64])
     {
         self.alpha = parameters[0];
         self.c = parameters[1];
-        self.d = parameters[2];
+    }
+
+    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                            training_inputs: &SMatrix<SM>,
+                                                                            training_outputs: &SVector<SV>)
+    {
+        // Both terms have the scale of the outputs once they are raised to the power d.
+        if let Some(amplitude) = fit_amplitude_square(training_outputs)
+        {
+            self.c = amplitude.powf(1. / self.d);
+            self.alpha = self.c / fit_input_square(training_inputs).unwrap_or(1.);
+        }
     }
 }
 
@@ -944,6 +978,11 @@ impl Kernel for Matern2
 /// The Hyperbolic Tangent Kernel.
 ///
 /// ker(x,y) = tanh(αx^Ty + c)
+///
+/// *WARNING:* this is not a valid covariance function for all parameters and data, training can thus fail.
+///
+/// It comes from support vector machines, where it is also called the sigmoid kernel.
+/// Use it to reproduce such a model, or if you know that it is valid for your data.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct HyperTan
@@ -1017,39 +1056,42 @@ impl Kernel for HyperTan
 
 //-----------------------------------------------
 
-/// The Multiquadric Kernel.
+/// The Inverse Multiquadric Kernel.
 ///
-/// k(x,y) = sqrt(||x-y||² + c²)
+/// k(x,y) = 1 / sqrt(||x-y||² + c²)
+///
+/// It decreases slowly with the distance, which keeps far away points correlated.
+/// `c` must not be zero.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
-pub struct Multiquadric
+pub struct InverseMultiquadric
 {
     /// Constant added to square of difference.
     pub c: f64
 }
 
-impl Multiquadric
+impl InverseMultiquadric
 {
-    /// Constructs a new Multiquadric Kernel.
-    pub fn new(c: f64) -> Multiquadric
+    /// Constructs a new Inverse Multiquadric Kernel.
+    pub fn new(c: f64) -> InverseMultiquadric
     {
-        Multiquadric { c }
+        InverseMultiquadric { c }
     }
 }
 
-/// Constructs a default Multiquadric Kernel.
+/// Constructs a default Inverse Multiquadric Kernel.
 ///
 /// The defaults are:
-/// - c = 0
-impl Default for Multiquadric
+/// - c = 1
+impl Default for InverseMultiquadric
 {
-    fn default() -> Multiquadric
+    fn default() -> InverseMultiquadric
     {
-        Multiquadric { c: 0f64 }
+        InverseMultiquadric { c: 1f64 }
     }
 }
 
-impl Kernel for Multiquadric
+impl Kernel for InverseMultiquadric
 {
     fn nb_parameters(&self) -> usize
     {
@@ -1061,7 +1103,7 @@ impl Kernel for Multiquadric
                                                                     x2: &SRowVector<S2>)
                                                                     -> f64
     {
-        distance_squared(x1, x2).sqrt().hypot(self.c)
+        1. / (distance_squared(x1, x2) + self.c * self.c).sqrt()
     }
 
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -1069,7 +1111,7 @@ impl Kernel for Multiquadric
                                                                       x2: &SRowVector<S2>)
                                                                       -> Vec<f64>
     {
-        let grad_c = self.c / distance_squared(x1, x2).sqrt().hypot(self.c);
+        let grad_c = -self.c / (distance_squared(x1, x2) + self.c * self.c).powf(1.5);
         vec![grad_c]
     }
 
@@ -1170,7 +1212,8 @@ impl Kernel for RationalQuadratic
 mod tests
 {
     use super::*;
-    use nalgebra::RowDVector;
+    use crate::algebra::make_covariance_matrix;
+    use nalgebra::{DMatrix, RowDVector};
 
     /// Compares the gradient of a kernel with central differences.
     fn check_gradient<K: Kernel>(name: &str, mut kernel: K)
@@ -1221,7 +1264,7 @@ mod tests
     fn polynomial_gradient_is_finite_at_zero()
     {
         let zero = RowDVector::from_vec(vec![0.0]);
-        assert_eq!(Polynomial::default().gradient(&zero, &zero), vec![0.0, 1.0, 0.0]);
+        assert_eq!(Polynomial::default().gradient(&zero, &zero), vec![0.0, 1.0]);
     }
 
     // The optimizer can make the length scale and the amplitude negative.
@@ -1260,9 +1303,10 @@ mod tests
     }
 
     #[test]
-    fn multiquadric_gradient()
+    fn inverse_multiquadric_gradient()
     {
-        check_gradient("Multiquadric", Multiquadric::new(0.7));
+        check_gradient("InverseMultiquadric", InverseMultiquadric::new(0.7));
+        check_gradient("InverseMultiquadric", InverseMultiquadric::new(-0.7));
     }
 
     #[test]
@@ -1280,5 +1324,27 @@ mod tests
         let k2 = KernelArith(Matern2::new(0.9, 1.2));
         check_gradient("KernelSum", k1 + k2);
         check_gradient("KernelProd", k1 * k2);
+    }
+
+    /// A covariance matrix cannot have a negative eigenvalue.
+    fn check_covariance<K: Kernel>(name: &str, kernel: K)
+    {
+        let inputs = DMatrix::from_fn(25, 2, |i, j| ((i * (7 + 6 * j)) % 25) as f64 / 5. - 2.4);
+        let covariance = make_covariance_matrix(&inputs, &inputs, &kernel);
+        let eigenvalues = covariance.symmetric_eigenvalues();
+        assert!(eigenvalues.min() > -1e-10 * eigenvalues.max(), "{name}: eigenvalue {}", eigenvalues.min());
+    }
+
+    #[test]
+    fn kernels_are_valid_covariances()
+    {
+        check_covariance("Linear", Linear::new(0.7));
+        check_covariance("Polynomial", Polynomial::new(0.8, 0.6, 3.0));
+        check_covariance("SquaredExp", SquaredExp::new(1.3, 0.7));
+        check_covariance("Exponential", Exponential::new(1.3, 0.7));
+        check_covariance("Matern1", Matern1::new(1.3, 0.7));
+        check_covariance("Matern2", Matern2::new(1.3, 0.7));
+        check_covariance("InverseMultiquadric", InverseMultiquadric::new(0.7));
+        check_covariance("RationalQuadratic", RationalQuadratic::new(1.4, 0.7));
     }
 }

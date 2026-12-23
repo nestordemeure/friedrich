@@ -383,3 +383,38 @@ fn rows_of_different_lengths_are_rejected()
 {
     GaussianProcess::default(vec![vec![1.0], vec![2.0, 3.0]], vec![0.0, 1.0]);
 }
+
+#[test]
+fn linear_and_polynomial_fits_find_the_offset()
+{
+    use friedrich::kernel::{Linear, Polynomial};
+    let predict = |scale_x: f64, scale_y: f64, degree: Option<f64>| -> f64 {
+        let inputs: Vec<Vec<f64>> = (0..20).map(|i| vec![scale_x * i as f64 / 10.0]).collect();
+        let outputs: Vec<f64> = inputs.iter().map(|x| scale_y * (5.0 - 2.0 * x[0] / scale_x)).collect();
+        let builder = GaussianProcess::builder(inputs, outputs).fit_kernel();
+        let point = vec![scale_x * 0.55];
+        let prediction: f64 = match degree
+        {
+            None => builder.set_kernel(Linear::default()).train().predict(&point),
+            Some(d) =>
+            {
+                let gp = builder.set_kernel(Polynomial::new(1.0, 0.0, d)).train();
+                assert_eq!(gp.kernel.d, d);
+                gp.predict(&point)
+            }
+        };
+        prediction / scale_y
+    };
+
+    let expected = 5.0 - 2.0 * 0.55;
+    let linear = predict(1.0, 1.0, None);
+    assert!((linear - expected).abs() < 0.1, "Linear: got {linear}");
+    for (scale_x, scale_y) in [(1.0, 1.0), (100.0, 0.01), (0.01, 100.0)]
+    {
+        for degree in [1.0, 2.0]
+        {
+            let polynomial = predict(scale_x, scale_y, Some(degree));
+            assert!((polynomial - expected).abs() < 0.1, "Polynomial {degree}: got {polynomial}");
+        }
+    }
+}
