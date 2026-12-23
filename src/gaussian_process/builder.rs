@@ -1,4 +1,4 @@
-use super::GaussianProcess;
+use super::{CholeskyError, GaussianProcess};
 use crate::conversion::Input;
 use crate::parameters::kernel::Kernel;
 use crate::parameters::prior::Prior;
@@ -186,7 +186,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
 
     /// Trains the gaussian process.
     /// Fits the parameters if requested.
-    pub fn train(mut self) -> GaussianProcess<KernelType, PriorType>
+    ///
+    /// Panics if the Cholesky decomposition fails, see [`GaussianProcessBuilder::try_train`].
+    pub fn train(self) -> GaussianProcess<KernelType, PriorType>
+    {
+        self.try_train().unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Same as [`GaussianProcessBuilder::train`] but returns an error if the Cholesky decomposition fails.
+    pub fn try_train(mut self) -> Result<GaussianProcess<KernelType, PriorType>, CholeskyError>
     {
         // prepare kernel and noise values using heuristics
         // TODO how to detect if values have been entered by the user meaning that he does not want an heuristic ?
@@ -196,20 +204,20 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
         }
 
         // Builds a gp.
-        let mut gp = GaussianProcess::<KernelType, PriorType>::new(self.prior,
-                                                                   self.kernel,
-                                                                   self.noise,
-                                                                   self.cholesky_epsilon,
-                                                                   self.training_inputs,
-                                                                   self.training_outputs);
+        let mut gp = GaussianProcess::<KernelType, PriorType>::try_new(self.prior,
+                                                                       self.kernel,
+                                                                       self.noise,
+                                                                       self.cholesky_epsilon,
+                                                                       self.training_inputs,
+                                                                       self.training_outputs)?;
 
         // Fits the model, if requested, on the training data.
-        gp.fit_parameters(self.should_fit_prior,
-                          self.should_fit_kernel,
-                          self.max_iter,
-                          self.convergence_fraction,
-                          self.max_time);
+        gp.try_fit_parameters(self.should_fit_prior,
+                              self.should_fit_kernel,
+                              self.max_iter,
+                              self.convergence_fraction,
+                              self.max_time)?;
 
-        gp
+        Ok(gp)
     }
 }

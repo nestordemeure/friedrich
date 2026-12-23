@@ -35,6 +35,23 @@ pub type VectorSlice<'a> = Matrix<f64, Dyn, U1, ViewStorage<'a, f64, Dyn, U1, U1
 //-----------------------------------------------------------------------------
 // COVARIANCE MATRIX
 
+/// The Cholesky decomposition of the covariance matrix failed.
+///
+/// The usual causes are a noise that is too small, or training inputs that are almost identical.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CholeskyError;
+
+impl std::fmt::Display for CholeskyError
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
+    {
+        write!(f,
+               "Cholesky decomposition failed, consider increasing the noise or setting `cholesky_epsilon` via `GaussianProcessBuilder`")
+    }
+}
+
+impl std::error::Error for CholeskyError {}
+
 /// computes a covariance matrix using a given kernel and two matrices
 /// the output has one row per row in m1 and one column per row in m2
 pub fn make_covariance_matrix<S1: Storage<f64, Dyn, Dyn>, S2: Storage<f64, Dyn, Dyn>, K: Kernel>(
@@ -53,11 +70,12 @@ pub fn make_covariance_matrix<S1: Storage<f64, Dyn, Dyn>, S2: Storage<f64, Dyn, 
 /// Computes the cholesky decomposition of the covariance matrix of some inputs.
 /// Adds a given diagonal noise.
 /// Relies on the fact that only the lower triangular part of the matrix is needed for the decomposition.
-pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(inputs: &SMatrix<S>,
-                                                                      kernel: &K,
-                                                                      diagonal_noise: f64,
-                                                                      cholesky_epsilon: Option<f64>)
-                                                                      -> Cholesky<f64, Dyn>
+pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(
+    inputs: &SMatrix<S>,
+    kernel: &K,
+    diagonal_noise: f64,
+    cholesky_epsilon: Option<f64>)
+    -> Result<Cholesky<f64, Dyn>, CholeskyError>
 {
     // Empty covariance matrix
     // TODO It would be faster to start with an an uninitialized matrix but it would require unsafe.
@@ -75,23 +93,14 @@ pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(inputs: &S
         covmatix[(col_index, col_index)] += diagonal_noise * diagonal_noise;
     }
 
-    if let Some(cholesky_epsilon) = cholesky_epsilon
+    let cholesky = match cholesky_epsilon
     {
-        match Cholesky::new_with_substitute(covmatix, cholesky_epsilon)
-        {
-            Some(v) => v,
-            None =>
-            {
-                panic!("Cholesky decomposition failed even though we used `cholesky_epsilon` value of {cholesky_epsilon}")
-            }
-        }
-    }
-    else
-    {
-        covmatix.cholesky().expect(
-            "Cholesky decomposition failed, consider setting `cholesky_epsilon` via `GaussianProcessBuilder`",
-        )
-    }
+        Some(cholesky_epsilon) => Cholesky::new_with_substitute(covmatix, cholesky_epsilon),
+        None => covmatix.cholesky()
+    };
+
+    // A substitution can succeed and still produce values that are not finite.
+    cholesky.filter(|c| c.l_dirty().diagonal().iter().all(|d| d.is_finite())).ok_or(CholeskyError)
 }
 
 /// Add rows to the covariance matrix by updating its Cholesky decomposition in place.

@@ -210,3 +210,29 @@ fn fit_does_not_depend_on_parameter_sign()
     let (positive, negative) = (fit(0.5), fit(-0.5));
     assert!((positive + negative).abs() < 1e-9, "{positive} and {negative} should be opposite");
 }
+
+#[test]
+fn try_train_reports_failed_decomposition()
+{
+    // Two identical inputs without noise make the covariance matrix singular.
+    let build = |noise: f64| {
+        GaussianProcess::builder(vec![vec![1.0], vec![1.0]], vec![0.0, 1.0]).set_noise(noise).try_train()
+    };
+    assert!(build(0.0).is_err());
+    assert!(build(0.1).is_ok());
+}
+
+#[test]
+fn model_stays_usable_after_failed_fit()
+{
+    // Without noise in the data, the fitted noise goes to zero.
+    let inputs: Vec<Vec<f64>> = (0..30).map(|i| vec![i as f64 * 0.1]).collect();
+    let outputs: Vec<f64> = inputs.iter().map(|x| x[0].sin()).collect();
+    let mut gp = GaussianProcess::builder(inputs, outputs).set_noise(1e-3).train();
+
+    let result = gp.try_fit_parameters(false, true, 1000, 0.0, chrono::Duration::seconds(60));
+    assert!(result.is_err());
+
+    let prediction: f64 = gp.predict(&vec![1.05]);
+    assert!((prediction - 1.05f64.sin()).abs() < 1e-3, "got {prediction}");
+}

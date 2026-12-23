@@ -41,6 +41,7 @@
 
 use crate::algebra::{add_rows_cholesky_cov_matrix, make_cholesky_cov_matrix, make_covariance_matrix, EMatrix,
                  EVector};
+pub use crate::algebra::CholeskyError;
 use crate::conversion::Input;
 use crate::parameters::{kernel, kernel::Kernel, prior, prior::Prior};
 use chrono::Duration;
@@ -139,6 +140,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 {
     /// Raw method to create a new gaussian process with the given parameters / data.
     /// We recommend that you use either the default parameters or the builder to simplify the definition process.
+    ///
+    /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_new`].
     pub fn new<T: Input>(prior: PriorType,
                          kernel: KernelType,
                          noise: f64,
@@ -146,6 +149,19 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                          training_inputs: T,
                          training_outputs: T::InVector)
                          -> Self
+    {
+        Self::try_new(prior, kernel, noise, cholesky_epsilon, training_inputs, training_outputs)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Same as [`GaussianProcess::new`] but returns an error if the Cholesky decomposition fails.
+    pub fn try_new<T: Input>(prior: PriorType,
+                             kernel: KernelType,
+                             noise: f64,
+                             cholesky_epsilon: Option<f64>,
+                             training_inputs: T,
+                             training_outputs: T::InVector)
+                             -> Result<Self, CholeskyError>
     {
         assert!(noise >= 0., "The noise parameter should non-negative but we tried to set it to {}", noise);
         let training_inputs = T::into_dmatrix(training_inputs);
@@ -156,14 +172,14 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let training_outputs = EVector::new(training_outputs - prior.prior(&training_inputs.as_matrix()));
         // computes cholesky decomposition
         let covmat_cholesky =
-            make_cholesky_cov_matrix(&training_inputs.as_matrix(), &kernel, noise, cholesky_epsilon);
-        GaussianProcess { prior,
-                          kernel,
-                          noise,
-                          cholesky_epsilon,
-                          training_inputs,
-                          training_outputs,
-                          covmat_cholesky }
+            make_cholesky_cov_matrix(&training_inputs.as_matrix(), &kernel, noise, cholesky_epsilon)?;
+        Ok(GaussianProcess { prior,
+                             kernel,
+                             noise,
+                             cholesky_epsilon,
+                             training_inputs,
+                             training_outputs,
+                             covmat_cholesky })
     }
 
     /// Adds new samples to the model.
@@ -399,12 +415,29 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Good default values for `max_iter`, `convergence_fraction` and `max_time` are `100`, `0.05` and `chrono::Duration::seconds(3600)` (one hour)
     ///
     /// Note that, if the `noise` parameter ends up unnaturally large after the fit, it is a good sign that the kernel is unadapted to the data.
+    ///
+    /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_fit_parameters`].
     pub fn fit_parameters(&mut self,
                           fit_prior: bool,
                           fit_kernel: bool,
                           max_iter: usize,
                           convergence_fraction: f64,
                           max_time: Duration)
+    {
+        self.try_fit_parameters(fit_prior, fit_kernel, max_iter, convergence_fraction, max_time)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Same as [`GaussianProcess::fit_parameters`] but returns an error if the Cholesky decomposition fails.
+    ///
+    /// After an error, the model keeps the last parameters that worked and stays usable.
+    pub fn try_fit_parameters(&mut self,
+                              fit_prior: bool,
+                              fit_kernel: bool,
+                              max_iter: usize,
+                              convergence_fraction: f64,
+                              max_time: Duration)
+                              -> Result<(), CholeskyError>
     {
         if fit_prior
         {
@@ -419,10 +452,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             if !fit_kernel
             {
                 // Retrains model from scratch.
-                self.covmat_cholesky = make_cholesky_cov_matrix(&self.training_inputs.as_matrix(),
-                                                                &self.kernel,
-                                                                self.noise,
-                                                                self.cholesky_epsilon);
+                self.retrain()?;
             }
         }
 
@@ -431,12 +461,23 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         {
             if self.kernel.is_scalable()
             {
-                self.scaled_optimize_parameters(max_iter, convergence_fraction, max_time);
+                self.scaled_optimize_parameters(max_iter, convergence_fraction, max_time)?;
             }
             else
             {
-                self.optimize_parameters(max_iter, convergence_fraction, max_time);
+                self.optimize_parameters(max_iter, convergence_fraction, max_time)?;
             }
         }
+        Ok(())
+    }
+
+    /// Recomputes the Cholesky decomposition from the current parameters.
+    fn retrain(&mut self) -> Result<(), CholeskyError>
+    {
+        self.covmat_cholesky = make_cholesky_cov_matrix(&self.training_inputs.as_matrix(),
+                                                        &self.kernel,
+                                                        self.noise,
+                                                        self.cholesky_epsilon)?;
+        Ok(())
     }
 }

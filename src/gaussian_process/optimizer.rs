@@ -11,7 +11,7 @@
 use chrono::{Duration, Utc};
 
 use super::GaussianProcess;
-use crate::algebra::{make_cholesky_cov_matrix, make_gradient_covariance_matrices};
+use crate::algebra::{make_gradient_covariance_matrices, CholeskyError};
 use crate::parameters::{kernel::Kernel, prior::Prior};
 
 impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType>
@@ -70,6 +70,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                       max_iter: usize,
                                       convergence_fraction: f64,
                                       max_time: Duration)
+                                      -> Result<(), CholeskyError>
     {
         // use the ADAM gradient descent algorithm
         // see [optimizing-gradient-descent](https://ruder.io/optimizing-gradient-descent/)
@@ -115,6 +116,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                 parameters[p] += delta * magnitude;
             }
 
+            let previous_parameters = self.kernel.get_parameters();
+            let previous_noise = self.noise;
+
             // Sets parameters.
             self.kernel.set_parameters(&parameters);
             if let Some(noise) = parameters.last()
@@ -124,10 +128,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             }
 
             // Fits model.
-            self.covmat_cholesky = make_cholesky_cov_matrix(&self.training_inputs.as_matrix(),
-                                                            &self.kernel,
-                                                            self.noise,
-                                                            self.cholesky_epsilon);
+            if let Err(error) = self.retrain()
+            {
+                // Goes back to the last parameters that worked.
+                self.kernel.set_parameters(&previous_parameters);
+                self.noise = previous_noise;
+                return Err(error);
+            }
 
             if (!had_significant_progress) || (Utc::now().signed_duration_since(time_start) > max_time)
             {
@@ -140,6 +147,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         self.likelihood(),
         parameters,
         self.noise);*/
+        Ok(())
     }
 
     //-------------------------------------------------------------------------------------------------
@@ -206,6 +214,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                              max_iter: usize,
                                              convergence_fraction: f64,
                                              max_time: Duration)
+                                             -> Result<(), CholeskyError>
     {
         // use the ADAM gradient descent algorithm
         // see [optimizing-gradient-descent](https://ruder.io/optimizing-gradient-descent/)
@@ -243,6 +252,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                 parameters[p] += delta * parameters[p].abs();
             }
 
+            let previous_parameters = self.kernel.get_parameters();
+            let previous_noise = self.noise;
+
             // Set parameters.
             self.kernel.set_parameters(&parameters);
             self.kernel.rescale(scale);
@@ -250,10 +262,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             parameters = self.kernel.get_parameters(); // Get parameters back as they have been rescaled.
 
             // Fits model.
-            self.covmat_cholesky = make_cholesky_cov_matrix(&self.training_inputs.as_matrix(),
-                                                            &self.kernel,
-                                                            self.noise,
-                                                            self.cholesky_epsilon);
+            if let Err(error) = self.retrain()
+            {
+                // Goes back to the last parameters that worked.
+                self.kernel.set_parameters(&previous_parameters);
+                self.noise = previous_noise;
+                return Err(error);
+            }
 
             if (!had_significant_progress) || (Utc::now().signed_duration_since(time_start) > max_time)
             {
@@ -266,5 +281,6 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         self.likelihood(),
         parameters,
         self.noise);*/
+        Ok(())
     }
 }
