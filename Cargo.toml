@@ -3,6 +3,7 @@ name = "friedrich"
 version = "0.7.0"
 authors = ["Nestor Demeure"]
 edition = "2024"
+rust-version = "1.89"
 
 # description of the crate
 # see https://doc.rust-lang.org/cargo/reference/manifest.html#package-metadata
@@ -13,6 +14,9 @@ readme = "readme.md"
 keywords = ["regression", "gaussian", "process", "kernel", "kriging"]
 categories = ["algorithms", "science"] # crates.io/category_slugs
 license = "Apache-2.0"
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["friedrich_serde"]

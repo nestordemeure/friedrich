@@ -1,10 +1,24 @@
-//! Prior
+//! # Priors
 //!
-//! When asked to predict a value for an input that is too dissimilar to known inputs, the model will return the prior.
-//! Furthermore the process will be fitted on the residual of the prior meaning that a good prior can significantly improve the precision of the model.
+//! When asked to predict a value for an input that is too dissimilar to known inputs, the model returns the prior.
+//! It is the *mean function* of the gaussian process.
 //!
-//! This can be a constant but also a polynomial or any model of the data.
-//! User-defined priors should implement the Prior trait.
+//! ```rust
+//! # use friedrich::gaussian_process::GaussianProcess;
+//! use friedrich::prior::{LinearPrior, Prior};
+//!
+//! # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
+//! # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
+//! let input_dimension = 1;
+//! let gp = GaussianProcess::builder(training_inputs, training_outputs).set_prior(LinearPrior::default(input_dimension))
+//!                                                                     .fit_prior()
+//!                                                                     .train();
+//! ```
+//!
+//! The process is trained on the residual of the prior, a good prior can thus significantly improve the precision of the model.
+//! It can be a constant but also a polynomial or any model of the data.
+//!
+//! User-defined priors should implement the [`Prior`] trait.
 
 use crate::algebra::{SMatrix, SVector};
 use nalgebra::DVector;
@@ -18,13 +32,13 @@ use nalgebra::{storage::Storage, Dyn, U1};
 /// User-defined priors should implement this trait.
 pub trait Prior
 {
-    /// Default value for the prior.
+    /// Default value for the prior, given the number of columns of the inputs.
     fn default(input_dimension: usize) -> Self;
 
-    /// Takes and input and return an output.
+    /// Takes a matrix with one input per row and returns one output per input.
     fn prior<S: Storage<f64, Dyn, Dyn>>(&self, input: &SMatrix<S>) -> DVector<f64>;
 
-    /// Optional, function that fits the prior on training data.
+    /// Optional, fits the prior on the training data.
     fn fit<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
                                                                           _training_inputs: &SMatrix<SM>,
                                                                           _training_outputs: &SVector<SV>)
@@ -37,7 +51,7 @@ pub trait Prior
 
 /// The Zero prior.
 ///
-/// This prior always return zero.
+/// This prior always returns zero.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct ZeroPrior {}
@@ -60,7 +74,7 @@ impl Prior for ZeroPrior
 /// The Constant prior.
 ///
 /// This prior returns a constant.
-/// It can be fit to return the mean of the training data.
+/// It can be fitted to return the mean of the training data.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct ConstantPrior
@@ -70,7 +84,7 @@ pub struct ConstantPrior
 
 impl ConstantPrior
 {
-    /// Constructs a new constant prior
+    /// Constructs a new constant prior.
     pub fn new(c: f64) -> Self
     {
         Self { c }
@@ -89,7 +103,7 @@ impl Prior for ConstantPrior
         DVector::from_element(input.nrows(), self.c)
     }
 
-    /// the prior is fitted on the mean of the training outputs
+    /// Sets the prior to the mean of the training outputs.
     fn fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
                                                                   _training_inputs: &SMatrix<SM>,
                                                                   training_outputs: &SVector<SV>)
@@ -102,7 +116,8 @@ impl Prior for ConstantPrior
 
 /// The Linear prior.
 ///
-/// This prior is a linear function which can be fit on the training data.
+/// This prior is a linear function of the inputs.
+/// It can be fitted on the training data.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct LinearPrior
@@ -148,11 +163,8 @@ impl Prior for LinearPrior
         let epsilon = 1e-12 * svd.singular_values.max();
         let weights = svd.solve(training_outputs, epsilon).expect("Linear prior fit : solve failed.");
 
-        // TODO Solve cannot be used with qr and full_piv_lu due to issue 667
-        //  (https://github.com/rustsim/nalgebra/issues/667).
-
-        // TODO Solve_mut fails on non-square systems with both qr and full_piv_lu due to issue 672
-        //  (https://github.com/rustsim/nalgebra/issues/672).
+        // TODO This could use a faster QR decomposition, but nalgebra cannot solve non-square systems with it
+        //  (https://github.com/dimforge/nalgebra/issues/672).
 
         // Extracts weights and intercept.
         self.intercept = weights[0];

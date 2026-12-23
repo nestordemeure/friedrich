@@ -1,20 +1,19 @@
-//! Gaussian process
+//! # Gaussian process
 //!
 //! ```rust
 //! # use friedrich::gaussian_process::GaussianProcess;
 //! # use chrono::Duration;
-//! // Trains a gaussian process on a dataset of one dimension vectors.
+//! // Trains a gaussian process on a dataset of one-dimensional vectors.
 //! let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
 //! let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
 //! let mut gp = GaussianProcess::default(training_inputs, training_outputs);
 //!
 //! // Predicts the mean and variance of a single point.
 //! let input = vec![1.];
-//! let mean = gp.predict(&input);
-//! let var = gp.predict_variance(&input);
+//! let (mean, var) = gp.predict_mean_variance(&input);
 //! println!("prediction: {} ± {}", mean, var.sqrt());
 //!
-//! // Makes several prediction.
+//! // Makes several predictions.
 //! let inputs = vec![vec![1.0], vec![2.0], vec![3.0]];
 //! let outputs = gp.predict(&inputs);
 //! println!("predictions: {:?}", outputs);
@@ -38,6 +37,8 @@
 //!   println!("sample {} : {:?}", i, sampler.sample(&mut rng));
 //! }
 //! ```
+//!
+//! Use the [`GaussianProcess::builder`] method to choose the kernel, the prior and the noise.
 
 use crate::algebra::{add_rows_cholesky_cov_matrix, make_cholesky_cov_matrix, make_covariance_matrix, EMatrix,
                  EVector};
@@ -56,7 +57,7 @@ pub use builder::GaussianProcessBuilder;
 
 mod optimizer;
 
-/// A Gaussian process that can be used to make predictions based on its training data
+/// A gaussian process that can be used to make predictions based on its training data.
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
 {
@@ -64,12 +65,12 @@ pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
     pub prior: PriorType,
     /// Kernel used to fit the process on the data.
     pub kernel: KernelType,
-    /// Amplitude of the noise of the data as provided by the user or deduced by the optimizer.
+    /// Standard deviation of the noise of the outputs, as provided by the user or deduced by the optimizer.
     pub noise: f64,
     #[cfg(feature = "friedrich_serde")]
     #[serde(rename = "cholesky_epsilon", default)]
     unused_option: crate::algebra::serialization::UnusedOption,
-    /// Data used for fit
+    /// Data used for the training.
     training_inputs: EMatrix,
     training_outputs: EVector,
     /// Cholesky decomposition of the covariance matrix trained on the current data points.
@@ -84,14 +85,12 @@ impl GaussianProcess<kernel::Gaussian, prior::ConstantPrior>
     ///
     /// ```rust
     /// # use friedrich::gaussian_process::GaussianProcess;
-    /// # fn main() {
-    /// // training data
+    /// // Training data.
     /// let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
     /// let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
     ///
-    /// // defining and training a model
+    /// // Defines and trains a model.
     /// let gp = GaussianProcess::default(training_inputs, training_outputs);
-    /// # }
     /// ```
     pub fn default<T: Input>(training_inputs: T, training_outputs: T::InVector) -> Self
     {
@@ -107,24 +106,21 @@ impl GaussianProcess<kernel::Gaussian, prior::ConstantPrior>
     /// # use friedrich::gaussian_process::GaussianProcess;
     /// # use friedrich::prior::*;
     /// # use friedrich::kernel::*;
-    /// # fn main() {
-    /// # // training data
     /// # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
     /// # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
-    /// // model parameters
+    /// // Model parameters.
     /// let input_dimension = 1;
     /// let output_noise = 0.1;
     /// let exponential_kernel = Exponential::default();
     /// let linear_prior = LinearPrior::default(input_dimension);
     ///
-    /// // defining and training a model
+    /// // Defines and trains a model.
     /// let gp = GaussianProcess::builder(training_inputs, training_outputs).set_noise(output_noise)
     ///                                                                     .set_kernel(exponential_kernel)
     ///                                                                     .fit_kernel()
     ///                                                                     .set_prior(linear_prior)
     ///                                                                     .fit_prior()
     ///                                                                     .train();
-    /// # }
     /// ```
     pub fn builder<T: Input>(training_inputs: T,
                              training_outputs: T::InVector)
@@ -138,7 +134,7 @@ impl GaussianProcess<kernel::Gaussian, prior::ConstantPrior>
 impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType>
 {
     /// Raw method to create a new gaussian process with the given parameters / data.
-    /// We recommend that you use either the default parameters or the builder to simplify the definition process.
+    /// We recommend that you use either [`GaussianProcess::default`] or [`GaussianProcess::builder`] to simplify the definition process.
     ///
     /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_new`].
     pub fn new<T: Input>(prior: PriorType,
@@ -181,8 +177,19 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
     /// Adds new samples to the model.
     ///
-    /// Updates the model (which is faster than a retraining from scratch)
-    /// but does not refit the parameters.
+    /// Updates the model (which is faster than retraining it from scratch) but does not refit the parameters.
+    ///
+    /// ```rust
+    /// # use friedrich::gaussian_process::GaussianProcess;
+    /// # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
+    /// # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
+    /// # let mut gp = GaussianProcess::default(training_inputs, training_outputs);
+    /// // Adds a single sample.
+    /// gp.add_samples(&vec![2.5], &0.5);
+    ///
+    /// // Adds several samples.
+    /// gp.add_samples(&vec![vec![0.], vec![5.]], &vec![2.0, -2.0]);
+    /// ```
     pub fn add_samples<T: Input>(&mut self, inputs: &T, outputs: &T::InVector)
     {
         let inputs = T::to_dmatrix(inputs);
@@ -207,7 +214,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Computes the log likelihood of the current model given the training data.
     ///
     /// This quantity can be used for model selection.
-    /// Given two models, the one with the highest score would be the one with the highest probability of producing the data.
+    /// Given two models trained on the same data, the one with the highest score is the most likely to have produced the data.
     pub fn likelihood(&self) -> f64
     {
         // formula : -1/2 (transpose(output)*cov(train,train)^-1*output + log|cov(train,train)| + size(train)*log(2*pi))
@@ -262,7 +269,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     }
 
     /// Predicts the variance of the gaussian process for each row of the input.
-    /// This quantity (and its square root) can be used as a proxy for the uncertainty of the prediction.
+    /// Its square root can be used as a proxy for the uncertainty of the prediction.
+    ///
+    /// This does not include the noise, add `noise²` to get the variance of a new measurement.
     pub fn predict_variance<T: Input>(&self, inputs: &T) -> T::OutVector
     {
         // formula, diagonal of : cov(input,input) - cov(input,train)*cov(train,train)^-1*cov(train,input)
@@ -303,14 +312,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     ///
     /// ```rust
     /// # use friedrich::gaussian_process::GaussianProcess;
-    /// # fn main() {
     /// # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
     /// # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
     /// let gp = GaussianProcess::default(training_inputs, training_outputs);
     /// let input = vec![1.];
     /// let (mean, var) = gp.predict_mean_variance(&input);
     /// println!("prediction: {} ± {}", mean, var.sqrt());
-    /// # }
     /// ```
     pub fn predict_mean_variance<T: Input>(&self, inputs: &T) -> (T::OutVector, T::OutVector)
     {
@@ -326,7 +333,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         (mean, variance)
     }
 
-    /// Returns the covariance matrix for the rows of the input.
+    /// Predicts the covariance matrix of the gaussian process for the rows of the input.
+    ///
+    /// Its diagonal is the output of [`GaussianProcess::predict_variance`].
     pub fn predict_covariance<T: Input>(&self, inputs: &T) -> DMatrix<f64>
     {
         // formula : cov(input,input) - cov(input,train)*cov(train,train)^-1*cov(train,input)
@@ -353,18 +362,16 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     ///
     /// ```rust
     /// # use friedrich::gaussian_process::GaussianProcess;
-    /// # fn main() {
     /// # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
     /// # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
     /// # let gp = GaussianProcess::default(training_inputs, training_outputs);
-    /// // computes the distribution at some new coordinates
+    /// // Computes the distribution at some new coordinates.
     /// let new_inputs = vec![vec![1.], vec![2.]];
     /// let sampler = gp.sample_at(&new_inputs);
     ///
-    /// // samples from the distribution
+    /// // Samples from the distribution.
     /// let mut rng = rand::rng();
     /// println!("samples a vector : {:?}", sampler.sample(&mut rng));
-    /// # }
     /// ```
     pub fn sample_at<T: Input>(&self, inputs: &T) -> MultivariateNormal<T>
     {
@@ -390,12 +397,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Fits the requested parameters and retrains the model.
     ///
     /// The fit of the noise and kernel parameters is done by gradient descent.
-    /// It runs for a maximum of `max_iter` iterations and stops prematurely if all gradients are below `convergence_fraction` time their associated parameter
+    /// It runs for a maximum of `max_iter` iterations and stops prematurely if no parameter changes by more than `convergence_fraction` times its value in one iteration
     /// or if it runs for more than `max_time`.
+    /// The model ends with the most likely parameters that were found.
     ///
-    /// Good default values for `max_iter`, `convergence_fraction` and `max_time` are `100`, `0.05` and `chrono::Duration::seconds(3600)` (one hour)
+    /// Good default values for `max_iter`, `convergence_fraction` and `max_time` are `100`, `0.05` and `chrono::Duration::seconds(3600)` (one hour).
     ///
-    /// Note that, if the `noise` parameter ends up unnaturally large after the fit, it is a good sign that the kernel is unadapted to the data.
+    /// Note that, if the `noise` parameter ends up unnaturally large after the fit, it is a good sign that the kernel is not adapted to the data.
     ///
     /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_fit_parameters`].
     pub fn fit_parameters(&mut self,

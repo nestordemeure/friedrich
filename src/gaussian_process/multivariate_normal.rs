@@ -5,10 +5,10 @@ use rand::{Rng, RngExt};
 use rand_distr::StandardNormal;
 use std::marker::PhantomData;
 
-/// Multivariate Normal Distribution.
+/// A multivariate normal distribution.
 ///
-/// This class is meant to be produced by the `sample_at` method of the gaussian process
-/// and can be used to sample the process at a given point / set of points :
+/// This type is meant to be produced by the [`GaussianProcess::sample_at`](super::GaussianProcess::sample_at) method
+/// and is used to sample the process at a given point or set of points:
 ///
 /// ```rust
 /// # use friedrich::gaussian_process::GaussianProcess;
@@ -26,11 +26,10 @@ use std::marker::PhantomData;
 /// println!("samples a vector : {:?}", sampler.sample(&mut rng));
 /// ```
 ///
-/// Note that the output type is a function of the input of `sample_at`, the method can be used on a vector of vectors as well as a single row :
+/// Note that the output type is a function of the input of `sample_at`, the method can be used on a vector of vectors as well as a single row:
 ///
 /// ```rust
 /// # use friedrich::gaussian_process::GaussianProcess;
-/// # // Trains a model.
 /// # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
 /// # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
 /// # let gp = GaussianProcess::default(training_inputs, training_outputs);
@@ -51,7 +50,7 @@ pub struct MultivariateNormal<T: Input>
 
 impl<T: Input> MultivariateNormal<T>
 {
-    /// Produces a new multivariate gaussian with the given parameters.
+    /// Constructs a new multivariate normal distribution with the given parameters.
     ///
     /// Panics if the covariance is not a covariance matrix or contains values that are not finite.
     pub fn new(mean: DVector<f64>, covariance: DMatrix<f64>) -> Self
@@ -73,13 +72,13 @@ impl<T: Input> MultivariateNormal<T>
         MultivariateNormal { mean, cholesky_covariance, input_type: PhantomData }
     }
 
-    /// Outputs the mean of the distribution.
+    /// Returns the mean of the distribution.
     pub fn mean(&self) -> T::OutVector
     {
         T::from_dvector(&self.mean)
     }
 
-    /// Takes a random number generator and uses it to sample from the distribution.
+    /// Samples from the distribution using the given random number generator.
     pub fn sample<RNG: Rng>(&self, rng: &mut RNG) -> T::OutVector
     {
         let normal = DVector::from_fn(self.mean.nrows(), |_, _| rng.sample(StandardNormal));

@@ -6,32 +6,32 @@ use ndarray::{Array1, ArrayBase, Data, Ix1, Ix2};
 //-----------------------------------------------------------------------------
 // TRAITS
 
-/// Implemented by `Input -> Output` type pairs
+/// Implemented by the types that can store the inputs of a gaussian process.
 ///
-/// Handles conversion to DMatrix type and stores information on associated output type.
-/// Most methods of this library can currently work with the following `input -> output` pairs :
+/// It handles the conversion to nalgebra types and gives the associated output types.
+/// Most methods of this library work with the following `input -> output` pairs:
 ///
 /// Input | Output | Description
 /// ---|---|---
 /// [`Vec<f64>`] | [`f64`] | A single, multidimensional, sample.
-/// [`Vec<Vec<f64>>`] | [`Vec<f64>`] | Each inner vector is a training sample.
-/// [`DMatrix<f64>`](https://docs.rs/nalgebra/0.34/nalgebra/base/type.DMatrix.html) | [`DVector<f64>`](https://docs.rs/nalgebra/0.34/nalgebra/base/type.DVector.html) | Using a [nalgebra](https://www.nalgebra.org/) matrix with one row per sample.
-/// [`Array1<f64>`](https://docs.rs/ndarray/0.17/ndarray/type.Array1.html) | [`f64`] | A single sample stored in a [ndarray](https://crates.io/crates/ndarray) array (using the `friedrich_ndarray` feature).
-/// [`Array2<f64>`](https://docs.rs/ndarray/0.17/ndarray/type.Array2.html) | [`Array1<f64>`](https://docs.rs/ndarray/0.17/ndarray/type.Array1.html) | Each row is a sample (using the `friedrich_ndarray` feature).
+/// [`Vec<Vec<f64>>`] | [`Vec<f64>`] | Each inner vector is a sample.
+/// [`DMatrix<f64>`] | [`DVector<f64>`] | A [nalgebra](https://nalgebra.rs/) matrix with one row per sample.
+/// [`ArrayBase<f64, Ix1>`](https://docs.rs/ndarray/latest/ndarray/struct.ArrayBase.html) | [`f64`] | A single sample stored in a [ndarray](https://crates.io/crates/ndarray) array (using the `friedrich_ndarray` feature).
+/// [`ArrayBase<f64, Ix2>`](https://docs.rs/ndarray/latest/ndarray/struct.ArrayBase.html) | [`Array1<f64>`](https://docs.rs/ndarray/latest/ndarray/type.Array1.html) | Each row is a sample (using the `friedrich_ndarray` feature).
 ///
-/// User-defined input type should implement this trait.
+/// Implement this trait to use your own input type.
 pub trait Input: Sized
 {
-    /// Type of the vectors storing training output data and given to methods.
+    /// Type of the vectors that store the training outputs.
     type InVector: Sized;
-    /// Type of the vectors output when a method is called.
+    /// Type of the vectors returned by the methods.
     type OutVector;
 
     /// Converts an input matrix to a DMatrix.
     fn to_dmatrix(m: &Self) -> DMatrix<f64>;
 
     /// Optional: converts an owned input matrix to a DMatrix.
-    /// This function is used for to reduce copies when the input type is compatible with DMatrix.
+    /// This function is used to reduce copies when the input type is compatible with DMatrix.
     fn into_dmatrix(m: Self) -> DMatrix<f64>
     {
         Self::to_dmatrix(&m)
@@ -41,7 +41,7 @@ pub trait Input: Sized
     fn to_dvector(v: &Self::InVector) -> DVector<f64>;
 
     /// Optional: converts an owned input vector to a DVector.
-    /// This function is used for to reduce copies when the input type is compatible with DVector.
+    /// This function is used to reduce copies when the input type is compatible with DVector.
     fn into_dvector(v: Self::InVector) -> DVector<f64>
     {
         Self::to_dvector(&v)

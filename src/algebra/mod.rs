@@ -13,25 +13,28 @@ use nalgebra::{storage::Storage, Cholesky, DMatrix, DVector, Dyn, Matrix, ViewSt
 //-----------------------------------------------------------------------------
 // ARBITRARY STORAGE TYPES
 
-/// matrix with arbitrary storage
-/// S: Storage<f64, Dyn, Dyn>
+/// Matrix with an arbitrary storage.
+///
+/// `S: Storage<f64, Dyn, Dyn>`
 pub type SMatrix<S> = Matrix<f64, Dyn, Dyn, S>;
 
-/// row vector with arbitrary storage
-/// S: Storage<f64, U1, Dyn>
+/// Row vector with an arbitrary storage.
+///
+/// `S: Storage<f64, U1, Dyn>`
 pub type SRowVector<S> = Matrix<f64, U1, Dyn, S>;
 
-/// vector with arbitrary storage
-/// S: Storage<f64, Dyn, U1>
+/// Vector with an arbitrary storage.
+///
+/// `S: Storage<f64, Dyn, U1>`
 pub type SVector<S> = Matrix<f64, Dyn, U1, S>;
 
 //-----------------------------------------------------------------------------
 // SLICE TYPES
 
-/// represents a slice of a matrix
+/// Represents a slice of a matrix.
 pub type MatrixSlice<'a> = Matrix<f64, Dyn, Dyn, ViewStorage<'a, f64, Dyn, Dyn, U1, Dyn>>;
 
-/// represents a view to a column from a matrix
+/// Represents a view to a column from a matrix.
 pub type VectorSlice<'a> = Matrix<f64, Dyn, U1, ViewStorage<'a, f64, Dyn, U1, U1, Dyn>>;
 
 //-----------------------------------------------------------------------------
@@ -53,8 +56,8 @@ impl std::fmt::Display for CholeskyError
 
 impl std::error::Error for CholeskyError {}
 
-/// computes a covariance matrix using a given kernel and two matrices
-/// the output has one row per row in m1 and one column per row in m2
+/// Computes a covariance matrix using a given kernel and two matrices.
+/// The output has one row per row in m1 and one column per row in m2.
 pub fn make_covariance_matrix<S1: Storage<f64, Dyn, Dyn>, S2: Storage<f64, Dyn, Dyn>, K: Kernel>(
     m1: &SMatrix<S1>,
     m2: &SMatrix<S2>,
@@ -68,7 +71,7 @@ pub fn make_covariance_matrix<S1: Storage<f64, Dyn, Dyn>, S2: Storage<f64, Dyn, 
     })
 }
 
-/// Computes the cholesky decomposition of the covariance matrix of some inputs.
+/// Computes the Cholesky decomposition of the covariance matrix of some inputs.
 /// Adds a given diagonal noise.
 /// Relies on the fact that only the lower triangular part of the matrix is needed for the decomposition.
 ///

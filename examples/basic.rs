@@ -4,7 +4,7 @@ use friedrich::gaussian_process::GaussianProcess;
 fn main()
 {
     {
-        // Trains a gaussian process on a dataset of one dimension vectors.
+        // Trains a gaussian process on a dataset of one-dimensional vectors.
         let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
         let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
         let mut gp = GaussianProcess::default(training_inputs, training_outputs);
@@ -31,7 +31,7 @@ fn main()
         gp.fit_parameters(fit_prior, fit_kernel, max_iter, convergence_fraction, max_time);
         println!("model is now updated.");
 
-        // Makes several prediction.
+        // Makes several predictions.
         let inputs = vec![vec![1.0], vec![2.0], vec![3.0]];
         let outputs = gp.predict(&inputs);
         println!("predictions: {:?}", outputs);

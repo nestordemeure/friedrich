@@ -74,8 +74,8 @@ pub trait AutoDiffKernel<const N: usize>: Default
     ///
     /// Use the `parameters` argument and not the parameters stored in `self`, which are not differentiated.
     ///
-    /// NOTE: Due to the optimization algorithm, this function might get illegal parameters (ie: negative parameters),
-    /// it is the duty of the function implementer to deal with them properly (ie : using an absolute value).
+    /// NOTE: Due to the optimization algorithm, this function might get illegal parameters (such as negative parameters),
+    /// it is the duty of the function implementer to deal with them properly (such as using an absolute value).
     ///
     /// The gradient is not finite where a function has no derivative, such as the square root of zero.
     /// It is also not finite for `x.powd(p)`, a power with a parameter as its exponent, if `x` is not strictly positive.

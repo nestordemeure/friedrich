@@ -7,7 +7,7 @@ use nalgebra::{DMatrix, DVector};
 
 /// Builder to set the parameters of a gaussian process.
 ///
-/// This class is meant to be produced by the `builder` method of the gaussian process and can be used to select the various parameters of the gaussian process :
+/// This type is meant to be produced by the [`GaussianProcess::builder`] method and is used to select the various parameters of the gaussian process:
 ///
 /// ```rust
 /// # use friedrich::gaussian_process::GaussianProcess;
@@ -23,7 +23,7 @@ use nalgebra::{DMatrix, DVector};
 /// let exponential_kernel = Exponential::default();
 /// let linear_prior = LinearPrior::default(input_dimension);
 ///
-/// // Defining and training a model.
+/// // Defines and trains a model.
 /// let gp = GaussianProcess::builder(training_inputs, training_outputs)
 ///     .set_noise(output_noise)
 ///     .set_kernel(exponential_kernel)
@@ -38,7 +38,7 @@ pub struct GaussianProcessBuilder<KernelType: Kernel, PriorType: Prior>
     prior: PriorType,
     /// Kernel used to fit the process on the data.
     kernel: KernelType,
-    /// Amplitude of the noise of the data.
+    /// Standard deviation of the noise of the outputs.
     noise: f64,
     /// Type of fit to be applied.
     should_fit_kernel: bool,
@@ -47,7 +47,7 @@ pub struct GaussianProcessBuilder<KernelType: Kernel, PriorType: Prior>
     max_iter: usize,
     convergence_fraction: f64,
     max_time: Duration,
-    /// Data use for training.
+    /// Data used for the training.
     training_inputs: DMatrix<f64>,
     training_outputs: DVector<f64>
 }
@@ -59,9 +59,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     /// The defaults are:
     /// - constant prior (0 unless fitted)
     /// - a gaussian kernel
-    /// - a noise of 10% of the output standard deviation (might be re-fitted in the absence of user provided value)
-    /// - does not fit parameters
-    /// - fit will run for a maximum of 100 iteration or one hour unless all gradients are below 5% time their associated parameter
+    /// - a noise of 10% of the standard deviation of the outputs
+    /// - no parameter is fitted
+    /// - a fit runs for a maximum of 100 iterations or one hour, and stops if no parameter changes by more than 5% in one iteration
     pub fn new<T: Input>(training_inputs: T, training_outputs: T::InVector) -> Self
     {
         let training_inputs = T::into_dmatrix(training_inputs);
@@ -90,8 +90,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     //----------------------------------------------------------------------------------------------
     // SETTERS
 
-    /// Sets a new prior.
-    /// See the documentation on priors for more information.
+    /// Sets the prior of the gaussian process.
+    /// See the [`prior`](crate::prior) module for more information.
     pub fn set_prior<NewPriorType: Prior>(self,
                                           prior: NewPriorType)
                                           -> GaussianProcessBuilder<KernelType, NewPriorType>
@@ -108,16 +108,16 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
                                  training_outputs: self.training_outputs }
     }
 
-    /// Sets the noise parameter.
-    /// It correspond to the standard deviation of the noise in the outputs of the training set.
+    /// Sets the noise of the gaussian process.
+    /// It corresponds to the standard deviation of the noise in the outputs of the training set.
     pub fn set_noise(self, noise: f64) -> Self
     {
         assert!(noise >= 0., "The noise parameter should non-negative but we tried to set it to {}", noise);
         GaussianProcessBuilder { noise, ..self }
     }
 
-    /// Changes the kernel of the gaussian process.
-    /// See the documentations on Kernels for more information.
+    /// Sets the kernel of the gaussian process.
+    /// See the [`kernel`](crate::kernel) module for more information.
     pub fn set_kernel<NewKernelType: Kernel>(self,
                                              kernel: NewKernelType)
                                              -> GaussianProcessBuilder<NewKernelType, PriorType>
@@ -134,17 +134,20 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
                                  training_outputs: self.training_outputs }
     }
 
-    /// Modifies the stopping criteria of the gradient descent used to fit the noise and kernel parameters.
+    /// Sets the stopping criteria of the gradient descent used to fit the noise and kernel parameters.
     ///
-    /// The optimizer runs for a maximum of `max_iter` iterations and stops prematurely if all gradients are below `convergence_fraction` time their associated parameter
-    /// or if it runs for more than `max_time`.
+    /// The optimizer runs for a maximum of `max_iter` iterations and stops prematurely if no parameter changes by more than `convergence_fraction` times its value in one iteration.
+    /// A smaller `convergence_fraction` gives more precise parameters.
     pub fn set_fit_parameters(self, max_iter: usize, convergence_fraction: f64) -> Self
     {
         GaussianProcessBuilder { max_iter, convergence_fraction, ..self }
     }
 
-    /// Asks for the parameters of the kernel to be fitted on the training data.
+    /// Asks for the noise and the parameters of the kernel to be fitted on the training data.
     /// The fitting will be done when the `train` method is called.
+    ///
+    /// Most kernels first replace their length scale and amplitude by an estimate based on the data.
+    /// To start from your own values, train the model without this method then call [`GaussianProcess::fit_parameters`].
     pub fn fit_kernel(self) -> Self
     {
         GaussianProcessBuilder { should_fit_kernel: true, ..self }

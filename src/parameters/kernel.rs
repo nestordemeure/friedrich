@@ -2,12 +2,47 @@
 //!
 //! A kernel is a function that maps from two row vectors to a scalar which is used to express the similarity between the vectors.
 //!
-//! To learn more about the properties of the provided kernels, we recommend the [Usual_covariance_functions](https://en.wikipedia.org/wiki/Gaussian_process#Usual_covariance_functions) Wikipedia page and the [kernel-functions-for-machine-learning-applications](http://crsouza.com/2010/03/17/kernel-functions-for-machine-learning-applications/#kernel_functions) article.
+//! ```rust
+//! # use friedrich::gaussian_process::GaussianProcess;
+//! use friedrich::kernel::{Gaussian, KernelArith, Periodic};
 //!
-//! User-defined kernels should implement the Kernel trait.
-//! To learn more about the implementation of kernels adapted to a particular problem, we recommend the chapter two (*Expressing Structure with Kernels*) and three (*Automatic Model Construction*) of the very good [Automatic Model Construction with Gaussian Processes](http://www.cs.toronto.edu/~duvenaud/thesis.pdf).
+//! // A pattern that repeats itself but changes slowly.
+//! let kernel = KernelArith(Gaussian::default()) * KernelArith(Periodic::default());
 //!
-//! This implementation is inspired by [rusty-machines'](https://github.com/AtheMathmo/rusty-machine/blob/master/src/learning/toolkit/kernel.rs).
+//! # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
+//! # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
+//! let gp = GaussianProcess::builder(training_inputs, training_outputs).set_kernel(kernel)
+//!                                                                     .fit_kernel()
+//!                                                                     .train();
+//! ```
+//!
+//! ## Provided kernels
+//!
+//! Kernel | Use it for
+//! ---|---
+//! [`Gaussian`] | Smooth functions, this is the default.
+//! [`Matern2`], [`Matern1`], [`Exponential`] | Functions that are less and less smooth.
+//! [`RationalQuadratic`], [`InverseMultiquadric`] | Functions that vary at several length scales.
+//! [`GaussianArd`], [`Matern2Ard`] | Inputs with different units or that do not have the same importance.
+//! [`Periodic`] | Functions that repeat themselves.
+//! [`Linear`], [`Polynomial`] | Trends.
+//! [`NeuralNetwork`] | Functions with sudden changes, such as steps.
+//! [`Hamming`] | Categories.
+//! [`Constant`] | An amplitude or an offset, in combination with other kernels.
+//! [`HyperTan`] | Reproducing a support vector machine.
+//!
+//! Use [`KernelArith`] to add and multiply kernels, and [`OnColumns`] to apply a kernel to some of the inputs.
+//!
+//! To learn more about the properties of the provided kernels, we recommend the [Usual covariance functions](https://en.wikipedia.org/wiki/Gaussian_process#Usual_covariance_functions) section of Wikipedia and the [kernel functions for machine learning applications](http://crsouza.com/2010/03/17/kernel-functions-for-machine-learning-applications/#kernel_functions) article.
+//!
+//! ## Your own kernels
+//!
+//! User-defined kernels should implement the [`Kernel`] trait.
+//! With the `friedrich_autodiff` feature, the `autodiff` module lets you define a kernel without writing its gradient.
+//!
+//! To learn more about the implementation of kernels adapted to a particular problem, we recommend chapters two (*Expressing Structure with Kernels*) and three (*Automatic Model Construction*) of the very good [Automatic Model Construction with Gaussian Processes](http://www.cs.toronto.edu/~duvenaud/thesis.pdf).
+//!
+//! This implementation is inspired by [rusty-machine's](https://github.com/AtheMathmo/rusty-machine/blob/master/src/learning/toolkit/kernel.rs).
 
 use crate::algebra::{SMatrix, SRowVector, SVector};
 use nalgebra::{storage::Storage, Dyn, MatrixView, U1};
@@ -18,18 +53,17 @@ use std::ops::{Add, Mul};
 
 /// The Kernel trait.
 ///
-/// If you want to provide a user-defined kernel, you should implement this trait.
+/// User-defined kernels should implement this trait.
 pub trait Kernel: Default
 {
-    /// Numbers of parameters (such as bandwidth and amplitude) of the kernel.
+    /// Returns the number of parameters (such as the length scale and the amplitude) of the kernel.
     ///
-    /// This should return a constant value for the kernel.
+    /// This value should not change once the model is trained.
     fn nb_parameters(&self) -> usize;
 
-    /// Can the kernel be rescaled (see the `rescale` function) ? This value is
-    /// `false` by default.
+    /// Can the kernel be rescaled (see the `rescale` function)? This value is `false` by default.
     ///
-    /// This should return constant value for the kernel.
+    /// This value should not change once the model is trained.
     fn is_scalable(&self) -> bool
     {
         false // TODO check whether more existing kernel can be made is_scalable
@@ -37,9 +71,9 @@ pub trait Kernel: Default
 
     /// Multiplies the amplitude of the kernel by the `scale` parameter such that a kernel `a*K(x,y)` becomes `scale*a*K(x,y)`.
     ///
-    /// When possible, do implement this function as it unlock a faster parameter fitting algorithm.
+    /// When possible, do implement this function as it unlocks a faster parameter fitting algorithm.
     ///
-    /// *WARNING:* the code will panic if you set `is_scalable` to `true` without providing a user defined implementation of this function.
+    /// *WARNING:* the code will panic if you set `is_scalable` to `true` without providing an implementation of this function.
     fn rescale(&mut self, _scale: f64)
     {
         // TODO Get rid of test and add ScalableKernel trait once specialization lands on stable.
@@ -54,29 +88,29 @@ pub trait Kernel: Default
     }
     /// Takes two equal length slices (row vector) and returns a scalar.
     ///
-    /// NOTE: Due to the optimization algorithm, this function might get illegal parameters (ie: negative parameters),
-    /// it is the duty of the function implementer to deal with them properly (ie : using an absolute value).
+    /// NOTE: Due to the optimization algorithm, this function might get illegal parameters (such as negative parameters),
+    /// it is the duty of the function implementer to deal with them properly (such as using an absolute value).
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                     x1: &SRowVector<S1>,
                                                                     x2: &SRowVector<S2>)
                                                                     -> f64;
 
-    /// Takes two equal length slices (row vector) and returns a vector containing the value of the gradient for each parameter in an arbitrary order.
+    /// Takes two equal length slices (row vector) and returns a vector containing the derivative for each parameter, in the same order as `get_parameters`.
     ///
-    /// NOTE: Due to the optimization algorithm, this function might get illegal parameters (ie: negative parameters),
-    /// it is the duty of the function implementer to deal with them properly (ie: using the absolute value of the parameter and multiplying its gradient by its original sign).
+    /// NOTE: Due to the optimization algorithm, this function might get illegal parameters (such as negative parameters),
+    /// it is the duty of the function implementer to deal with them properly (such as using the absolute value of the parameter and multiplying its gradient by its original sign).
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                       x1: &SRowVector<S1>,
                                                                       x2: &SRowVector<S2>)
                                                                       -> Vec<f64>;
 
-    /// Returns a vector containing all the parameters of the kernel in the same order as the outputs of the `gradient` function.
+    /// Returns a vector containing all the parameters of the kernel.
     fn get_parameters(&self) -> Vec<f64>;
 
-    /// Sets all the parameters of the kernel by reading them from a slice where they are in the same order as the outputs of the `gradient` function.
+    /// Sets all the parameters of the kernel, in the same order as `get_parameters`.
     fn set_parameters(&mut self, parameters: &[f64]);
 
-    /// Optional, function that fits the kernel parameters on the training data using fast heuristics.
+    /// Optional, sets the kernel parameters from the training data using fast heuristics.
     /// This is used as a starting point for gradient descent.
     fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
                                                                             _training_inputs: &SMatrix<SM>,
@@ -183,10 +217,9 @@ fn scaled_distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>
 
 /// The sum of two kernels.
 ///
-/// This struct should not be directly instantiated but instead is created when we add two kernels together.
+/// It is created by adding two kernels, see [`KernelArith`].
 ///
-/// Note that it will be more efficient to implement the final kernel manually yourself.
-/// However this provides an easy mechanism to test different combinations.
+/// This is an easy way to test different combinations, it is more efficient to implement the final kernel yourself.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct KernelSum<T, U>
@@ -272,10 +305,9 @@ impl<T: Kernel, U: Kernel> Default for KernelSum<T, U>
 
 /// The point-wise product of two kernels.
 ///
-/// This struct should not be directly instantiated but instead is created when we multiply two kernels together.
+/// It is created by multiplying two kernels, see [`KernelArith`].
 ///
-/// Note that it will be more efficient to implement the final kernel manually yourself.
-/// However this provides an easy mechanism to test different combinations.
+/// This is an easy way to test different combinations, it is more efficient to implement the final kernel yourself.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct KernelProd<T, U>
@@ -384,7 +416,16 @@ impl<T: Kernel, U: Kernel> Default for KernelProd<T, U>
     }
 }
 
-/// A wrapper tuple struct used for kernel arithmetic
+/// A wrapper used to add and multiply kernels.
+///
+/// ```rust
+/// # use friedrich::kernel::*;
+/// // Wrap the kernels, their sum and product are kernels.
+/// let trend_and_pattern = KernelArith(Linear::default()) + KernelArith(Periodic::default());
+///
+/// // Wrap the result to combine it again.
+/// let kernel = KernelArith(trend_and_pattern) * KernelArith(Gaussian::default());
+/// ```
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct KernelArith<K: Kernel>(pub K);
@@ -558,7 +599,7 @@ impl<K: Kernel> Kernel for OnColumns<K>
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Linear
 {
-    /// Constant term added to inner product.
+    /// The constant added to the inner product.
     pub c: f64
 }
 
@@ -636,9 +677,9 @@ impl Kernel for Linear
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Polynomial
 {
-    /// Scaling of the inner product.
+    /// The scaling of the inner product.
     pub alpha: f64,
-    /// Constant added to inner product.
+    /// The constant added to the inner product.
     pub c: f64,
     /// The power to raise the sum to.
     pub d: f64
@@ -722,7 +763,7 @@ impl Kernel for Polynomial
 
 //-----------------------------------------------
 
-/// Gaussian kernel.
+/// The Gaussian Kernel.
 ///
 /// Equivalent to a squared exponential kernel.
 ///
@@ -731,7 +772,7 @@ impl Kernel for Polynomial
 /// Where A is the amplitude and l the length scale.
 pub type Gaussian = SquaredExp;
 
-/// Squared exponential kernel
+/// The Squared Exponential Kernel.
 ///
 /// Equivalent to a gaussian kernel.
 ///
@@ -750,14 +791,14 @@ pub struct SquaredExp
 
 impl SquaredExp
 {
-    /// Construct a new squared exponential kernel (gaussian).
+    /// Constructs a new Squared Exponential Kernel.
     pub fn new(ls: f64, ampl: f64) -> SquaredExp
     {
         SquaredExp { ls, ampl }
     }
 }
 
-/// Constructs the default Squared Exp kernel.
+/// Constructs the default Squared Exponential Kernel.
 ///
 /// The defaults are:
 /// - ls = 1
@@ -782,7 +823,6 @@ impl Kernel for SquaredExp
         true
     }
 
-    /// The squared exponential kernel function.
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                     x1: &SRowVector<S1>,
                                                                     x2: &SRowVector<S2>)
@@ -855,18 +895,18 @@ pub struct Exponential
 
 impl Exponential
 {
-    /// Construct a new exponential kernel.
+    /// Constructs a new Exponential Kernel.
     pub fn new(ls: f64, ampl: f64) -> Exponential
     {
         Exponential { ls, ampl }
     }
 }
 
-/// Constructs the default Exponential kernel.
+/// Constructs the default Exponential Kernel.
 ///
 /// The defaults are:
 /// - ls = 1
-/// - amplitude = 1
+/// - ampl = 1
 impl Default for Exponential
 {
     fn default() -> Exponential
@@ -887,7 +927,6 @@ impl Kernel for Exponential
         true
     }
 
-    /// The exponential kernel function.
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                     x1: &SRowVector<S1>,
                                                                     x2: &SRowVector<S2>)
@@ -943,7 +982,7 @@ impl Kernel for Exponential
 
 //-----------------------------------------------
 
-/// The Matèrn1 kernel which is 1 differentiable and correspond to a classical Matèrn kernel with nu=3/2.
+/// The Matérn1 Kernel, which is differentiable once and corresponds to a classical Matérn kernel with nu=3/2.
 ///
 /// k(x,y) = A (1 + ||x-y||sqrt(3)/l) exp(-||x-y||sqrt(3)/l)
 ///
@@ -960,18 +999,18 @@ pub struct Matern1
 
 impl Matern1
 {
-    /// Construct a new matèrn1 kernel.
+    /// Constructs a new Matérn1 Kernel.
     pub fn new(ls: f64, ampl: f64) -> Matern1
     {
         Matern1 { ls, ampl }
     }
 }
 
-/// Constructs the default Matern1 kernel.
+/// Constructs the default Matérn1 Kernel.
 ///
 /// The defaults are:
 /// - ls = 1
-/// - amplitude = 1
+/// - ampl = 1
 impl Default for Matern1
 {
     fn default() -> Matern1
@@ -992,7 +1031,6 @@ impl Kernel for Matern1
         true
     }
 
-    /// The matèrn1 kernel function.
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                     x1: &SRowVector<S1>,
                                                                     x2: &SRowVector<S2>)
@@ -1050,7 +1088,7 @@ impl Kernel for Matern1
 
 //-----------------------------------------------
 
-/// The Matèrn2 kernel which is 2 differentiable and correspond to a classical Matèrn kernel with nu=5/2.
+/// The Matérn2 Kernel, which is differentiable twice and corresponds to a classical Matérn kernel with nu=5/2.
 ///
 /// k(x,y) = A (1 + ||x-y||sqrt(5)/l + ||x-y||²5/3l²) exp(-||x-y||sqrt(5)/l)
 ///
@@ -1067,18 +1105,18 @@ pub struct Matern2
 
 impl Matern2
 {
-    /// Construct a new matèrn2 kernel.
+    /// Constructs a new Matérn2 Kernel.
     pub fn new(ls: f64, ampl: f64) -> Matern2
     {
         Matern2 { ls, ampl }
     }
 }
 
-/// Constructs the default Matern2 kernel.
+/// Constructs the default Matérn2 Kernel.
 ///
 /// The defaults are:
 /// - ls = 1
-/// - amplitude = 1
+/// - ampl = 1
 impl Default for Matern2
 {
     fn default() -> Matern2
@@ -1099,7 +1137,6 @@ impl Kernel for Matern2
         true
     }
 
-    /// The matèrn2 kernel function.
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                     x1: &SRowVector<S1>,
                                                                     x2: &SRowVector<S2>)
@@ -1160,7 +1197,7 @@ impl Kernel for Matern2
 
 /// The Hyperbolic Tangent Kernel.
 ///
-/// ker(x,y) = tanh(αx^Ty + c)
+/// k(x,y) = tanh(αx^Ty + c)
 ///
 /// *WARNING:* this is not a valid covariance function for all parameters and data, training can thus fail.
 ///
@@ -1173,7 +1210,7 @@ pub struct HyperTan
 {
     /// The scaling of the inner product.
     pub alpha: f64,
-    /// The constant to add to the inner product.
+    /// The constant added to the inner product.
     pub c: f64
 }
 
@@ -1186,7 +1223,7 @@ impl HyperTan
     }
 }
 
-/// Constructs a default Hyperbolic Tangent Kernel.
+/// Constructs the default Hyperbolic Tangent Kernel.
 ///
 /// The defaults are:
 /// - alpha = 1
@@ -1267,7 +1304,7 @@ impl InverseMultiquadric
     }
 }
 
-/// Constructs a default Inverse Multiquadric Kernel.
+/// Constructs the default Inverse Multiquadric Kernel.
 ///
 /// The defaults are:
 /// - ls = 1
@@ -1343,14 +1380,14 @@ impl Kernel for InverseMultiquadric
 ///
 /// k(x,y) = A (1 + ||x-y||² / (2αl²))^-α
 ///
-/// Where A is the amplitude, l the length scale and α controls the weight of the large distances.
+/// Where A is the amplitude, l the length scale and α the weight of the large distances.
 /// It is a mix of gaussian kernels with different length scales.
 #[derive(Clone, Copy, Debug)]
 pub struct RationalQuadratic
 {
-    /// Controls inverse power and difference scale.
+    /// The weight of the large distances, a large value gives a gaussian kernel.
     pub alpha: f64,
-    /// Length scale controls scale of difference.
+    /// The length scale of the kernel.
     pub ls: f64,
     /// The amplitude of the kernel.
     pub ampl: f64
@@ -1365,7 +1402,7 @@ impl RationalQuadratic
     }
 }
 
-/// The default Rational Quadratic Kernel.
+/// Constructs the default Rational Quadratic Kernel.
 ///
 /// The defaults are:
 /// - alpha = 1
@@ -1464,14 +1501,14 @@ pub struct Constant
 
 impl Constant
 {
-    /// Constructs a new Constant kernel.
+    /// Constructs a new Constant Kernel.
     pub fn new(ampl: f64) -> Constant
     {
         Constant { ampl }
     }
 }
 
-/// Constructs the default Constant kernel.
+/// Constructs the default Constant Kernel.
 ///
 /// The defaults are:
 /// - ampl = 1
@@ -1536,7 +1573,7 @@ impl Kernel for Constant
 
 //-----------------------------------------------
 
-/// The Periodic Kernel, also called the Exp-Sine-Squared kernel.
+/// The Periodic Kernel, also called the Exp-Sine-Squared Kernel.
 ///
 /// k(x,y) = A exp(-2 Σ sin²(π(x_i-y_i)/p) / l²)
 ///
@@ -1561,14 +1598,14 @@ pub struct Periodic
 
 impl Periodic
 {
-    /// Constructs a new Periodic kernel.
+    /// Constructs a new Periodic Kernel.
     pub fn new(ls: f64, period: f64, ampl: f64) -> Periodic
     {
         Periodic { ls, period, ampl }
     }
 }
 
-/// Constructs the default Periodic kernel.
+/// Constructs the default Periodic Kernel.
 ///
 /// The defaults are:
 /// - ls = 1
@@ -1655,7 +1692,7 @@ impl Kernel for Periodic
 
 //-----------------------------------------------
 
-/// The Gaussian kernel with one length scale per input dimension.
+/// The Gaussian Kernel with one length scale per input dimension.
 ///
 /// k(x,y) = A exp(-r² / 2)
 ///
@@ -1678,14 +1715,14 @@ pub struct GaussianArd
 
 impl GaussianArd
 {
-    /// Constructs a new Gaussian kernel with one length scale per dimension.
+    /// Constructs a new Gaussian Kernel with one length scale per dimension.
     pub fn new(ls: Vec<f64>, ampl: f64) -> GaussianArd
     {
         GaussianArd { ls, ampl }
     }
 }
 
-/// Constructs the default Gaussian kernel with one length scale per dimension.
+/// Constructs the default Gaussian Kernel with one length scale per dimension.
 ///
 /// The defaults are:
 /// - ls = 1 for all dimensions
@@ -1763,7 +1800,7 @@ impl Kernel for GaussianArd
 
 //-----------------------------------------------
 
-/// The Matèrn2 kernel with one length scale per input dimension.
+/// The Matérn2 Kernel with one length scale per input dimension.
 ///
 /// k(x,y) = A (1 + sqrt(5)r + 5r²/3) exp(-sqrt(5)r)
 ///
@@ -1786,14 +1823,14 @@ pub struct Matern2Ard
 
 impl Matern2Ard
 {
-    /// Constructs a new Matèrn2 kernel with one length scale per dimension.
+    /// Constructs a new Matérn2 Kernel with one length scale per dimension.
     pub fn new(ls: Vec<f64>, ampl: f64) -> Matern2Ard
     {
         Matern2Ard { ls, ampl }
     }
 }
 
-/// Constructs the default Matèrn2 kernel with one length scale per dimension.
+/// Constructs the default Matérn2 Kernel with one length scale per dimension.
 ///
 /// The defaults are:
 /// - ls = 1 for all dimensions
@@ -1873,7 +1910,7 @@ impl Kernel for Matern2Ard
 
 //-----------------------------------------------
 
-/// The Neural Network Kernel, also called the arcsine kernel.
+/// The Neural Network Kernel, also called the Arcsine Kernel.
 ///
 /// k(x,y) = A 2/π asin(2(b + wx^Ty) / sqrt((1 + 2(b + wx^Tx))(1 + 2(b + wy^Ty))))
 ///
@@ -1896,14 +1933,14 @@ pub struct NeuralNetwork
 
 impl NeuralNetwork
 {
-    /// Constructs a new Neural Network kernel.
+    /// Constructs a new Neural Network Kernel.
     pub fn new(bias: f64, weight: f64, ampl: f64) -> NeuralNetwork
     {
         NeuralNetwork { bias, weight, ampl }
     }
 }
 
-/// Constructs the default Neural Network kernel.
+/// Constructs the default Neural Network Kernel.
 ///
 /// The defaults are:
 /// - bias = 1
@@ -2011,14 +2048,14 @@ pub struct Hamming
 
 impl Hamming
 {
-    /// Constructs a new Hamming kernel.
+    /// Constructs a new Hamming Kernel.
     pub fn new(ls: f64, ampl: f64) -> Hamming
     {
         Hamming { ls, ampl }
     }
 }
 
-/// Constructs the default Hamming kernel.
+/// Constructs the default Hamming Kernel.
 ///
 /// The defaults are:
 /// - ls = 1

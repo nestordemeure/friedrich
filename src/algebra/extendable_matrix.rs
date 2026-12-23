@@ -10,7 +10,7 @@ use nalgebra::{storage::Storage, Dyn, U1};
 //-----------------------------------------------------------------------------
 // MATRIX
 
-/// a matrix that can grow to add additional rows efficiently
+/// A matrix that can grow to add additional rows efficiently.
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct EMatrix
 {
@@ -50,7 +50,7 @@ impl EMatrix
         self.nrows += rows.nrows();
     }
 
-    /// returns a slice to the data inside the extendable matrix
+    /// Returns a slice to the data inside the extendable matrix.
     pub fn as_matrix(&self) -> MatrixSlice<'_>
     {
         self.data.index((..self.nrows, ..))
@@ -78,7 +78,7 @@ impl EVector
         EVector { data, nrows }
     }
 
-    /// Add rows to the vector.
+    /// Adds rows to the vector.
     pub fn add_rows<S: Storage<f64, Dyn, U1>>(&mut self, rows: &SVector<S>)
     {
         // If we do not have enough rows, we grow the underlying vector.
@@ -100,14 +100,14 @@ impl EVector
         self.nrows += rows.nrows();
     }
 
-    /// Returns a slice to the data inside the extendable matrix.
+    /// Returns a slice to the data inside the extendable vector.
     pub fn as_vector(&self) -> VectorSlice<'_>
     {
         self.data.index((..self.nrows, ..))
     }
 
-    /// assigns new content to the vector
-    /// the new vector must be of the same size as the old vector
+    /// Assigns new content to the vector.
+    /// The new vector must be of the same size as the old vector.
     pub fn assign<S: Storage<f64, Dyn, U1>>(&mut self, rows: &SVector<S>)
     {
         assert_eq!(rows.nrows(), self.nrows);
