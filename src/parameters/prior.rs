@@ -176,6 +176,12 @@ impl Prior for LinearPrior
 
         let mean_output = training_outputs.mean();
         self.weights = DVector::zeros(inputs.ncols());
+        if !(mean_output.is_finite() && inputs.iter().all(|x| x.is_finite()))
+        {
+            // The SVD does not support these values, the model will report an error.
+            self.intercept = f64::NAN;
+            return;
+        }
         if inputs.ncols() > 0
         {
             // Solve linear system using an SVD decomposition.

@@ -63,7 +63,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     /// The defaults are:
     /// - constant prior (0 unless fitted)
     /// - a gaussian kernel
-    /// - a noise of 10% of the standard deviation of the outputs (or of the kernel if the outputs are identical), or zero if the noise of each sample is given
+    /// - a noise of 10% of the standard deviation of the outputs, once the prior is removed (or of the kernel if the outputs are identical), or zero if the noise of each sample is given
     /// - no parameter is fitted
     /// - a fit runs for a maximum of 100 iterations or one hour, and stops if the next iteration should improve the log-likelihood by less than 0.01
     pub fn new<T: Input>(training_inputs: T, training_outputs: T::InVector) -> Self
@@ -213,12 +213,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
         {
             self.prior.fit(&self.training_inputs, &self.training_outputs);
         }
+        // The kernel and the noise model what is left by the prior, unless it only contains rounding errors.
+        let residuals = &self.training_outputs - self.prior.prior(&self.training_inputs);
+        let is_negligible = residuals.amax() <= 1e-14 * self.training_outputs.amax();
+        let outputs = if is_negligible { &self.training_outputs } else { &residuals };
         if self.should_fit_kernel
         {
-            // The kernel models what is left by the prior, unless it only contains rounding errors.
-            let residuals = &self.training_outputs - self.prior.prior(&self.training_inputs);
-            let is_negligible = residuals.amax() <= 1e-14 * self.training_outputs.amax();
-            let outputs = if is_negligible { &self.training_outputs } else { &residuals };
             self.kernel.heuristic_fit(&self.training_inputs, outputs);
         }
 
@@ -228,7 +228,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
             Some(_) => 0.,
             None =>
             {
-                let variance = output_variance(&self.training_outputs);
+                let variance = output_variance(outputs);
                 // Identical outputs give no information, uses the amplitude of the kernel to keep a noise that can be fitted.
                 let first_input = self.training_inputs.row_iter().next();
                 let amplitude = || first_input.map_or(0., |x| self.kernel.kernel(&x, &x).abs());

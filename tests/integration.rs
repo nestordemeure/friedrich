@@ -1191,3 +1191,65 @@ fn fit_does_not_depend_on_the_offset_of_the_outputs()
             gp.likelihood(),
             expected.likelihood());
 }
+
+#[test]
+fn linear_prior_reports_inputs_that_are_not_finite()
+{
+    use friedrich::prior::{LinearPrior, Prior};
+    for value in [f64::NAN, f64::INFINITY]
+    {
+        let inputs = vec![vec![1., 2., 3.], vec![4., value, 6.], vec![7., 9., 1.]];
+        let result = GaussianProcess::builder(inputs, vec![0., 1., 2.]).set_prior(LinearPrior::default(3))
+                                                                       .fit_prior()
+                                                                       .try_train();
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+fn small_signal_is_found_behind_a_large_trend()
+{
+    use friedrich::kernel::Matern2;
+    use friedrich::prior::{LinearPrior, Prior};
+    let signal = |x: f64| (2. * x).sin();
+    for slope in [0., 1e3, 1e4]
+    {
+        let inputs: Vec<_> = (0..50).map(|i| vec![i as f64 * 0.2]).collect();
+        let outputs: Vec<_> =
+            (0..50).map(|i| slope * inputs[i][0] + signal(inputs[i][0]) + 0.05 * (i as f64 * 7.3).sin())
+                   .collect();
+        let gp = GaussianProcess::builder(inputs, outputs).set_prior(LinearPrior::default(1))
+                                                          .fit_prior()
+                                                          .set_kernel(Matern2::default())
+                                                          .fit_kernel()
+                                                          .train();
+        let prediction: f64 = gp.predict(&vec![3.9]);
+        assert!((prediction - slope * 3.9 - signal(3.9)).abs() < 0.1, "slope {slope}: {prediction}");
+    }
+}
+
+#[test]
+fn fit_does_not_set_the_noise_to_zero()
+{
+    let start: Vec<_> = (0..10).map(|i| vec![-0.7 * i as f64]).collect();
+    let mut gp = GaussianProcess::builder(start, vec![5.; 10]).set_noise(1e-6).fit_kernel().train();
+    assert!(gp.noise() > 0.);
+    let (inputs, outputs) = make_noisy_sine();
+    gp.add_samples(&inputs, &outputs);
+    gp.fit_parameters(true, true, 100, 0.01, chrono::Duration::seconds(60));
+    assert!(gp.noise() > 0.1, "noise: {}", gp.noise());
+}
+
+#[test]
+fn default_model_does_not_mistake_a_signal_for_noise()
+{
+    for phase in 0..10
+    {
+        let signal = |x: f64| (2. * x + 0.6 * phase as f64).sin();
+        let inputs: Vec<_> = (0..40).map(|i| vec![0.25 * i as f64]).collect();
+        let outputs: Vec<_> =
+            inputs.iter().enumerate().map(|(i, x)| signal(x[0]) + 0.3 * (i as f64 * 7.3).sin()).collect();
+        let gp = GaussianProcess::default(inputs, outputs);
+        assert!(gp.noise() < 0.4, "phase {phase}: noise {}, {:?}", gp.noise(), gp.kernel());
+    }
+}
