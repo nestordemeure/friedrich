@@ -65,10 +65,15 @@ pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
     pub kernel: KernelType,
     /// Amplitude of the noise of the data as provided by the user or deduced by the optimizer.
     pub noise: f64,
+    #[cfg(feature = "friedrich_serde")]
+    #[serde(rename = "cholesky_epsilon", default)]
+    unused_option: crate::algebra::serialization::UnusedOption,
     /// Data used for fit
     training_inputs: EMatrix,
     training_outputs: EVector,
     /// Cholesky decomposition of the covariance matrix trained on the current data points.
+    #[cfg_attr(feature = "friedrich_serde",
+               serde(deserialize_with = "crate::algebra::serialization::deserialize_cholesky"))]
     covmat_cholesky: Cholesky<f64, Dyn>
 }
 
@@ -163,7 +168,14 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let training_outputs = EVector::new(training_outputs - prior.prior(&training_inputs.as_matrix()));
         // computes cholesky decomposition
         let covmat_cholesky = make_cholesky_cov_matrix(&training_inputs.as_matrix(), &kernel, noise)?;
-        Ok(GaussianProcess { prior, kernel, noise, training_inputs, training_outputs, covmat_cholesky })
+        Ok(GaussianProcess { prior,
+                             kernel,
+                             noise,
+                             #[cfg(feature = "friedrich_serde")]
+                             unused_option: Default::default(),
+                             training_inputs,
+                             training_outputs,
+                             covmat_cholesky })
     }
 
     /// Adds new samples to the model.

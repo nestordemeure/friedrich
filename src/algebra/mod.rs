@@ -3,6 +3,8 @@
 //! Various internal operations
 
 mod extendable_matrix;
+#[cfg(feature = "friedrich_serde")]
+pub mod serialization;
 pub use extendable_matrix::{EMatrix, EVector};
 
 use crate::parameters::kernel::Kernel;
@@ -78,8 +80,9 @@ pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(
     -> Result<Cholesky<f64, Dyn>, CholeskyError>
 {
     // Empty covariance matrix
+    // The upper triangular part stays at zero.
     // TODO It would be faster to start with an an uninitialized matrix but it would require unsafe.
-    let mut covmatix = DMatrix::<f64>::from_element(inputs.nrows(), inputs.nrows(), f64::NAN);
+    let mut covmatix = DMatrix::<f64>::zeros(inputs.nrows(), inputs.nrows());
 
     // computes the covariance for all the lower triangular matrix
     for (col_index, x) in inputs.row_iter().enumerate()

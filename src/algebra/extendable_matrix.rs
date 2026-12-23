@@ -14,6 +14,8 @@ use nalgebra::{storage::Storage, Dyn, U1};
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct EMatrix
 {
+    #[cfg_attr(feature = "friedrich_serde",
+               serde(deserialize_with = "crate::algebra::serialization::deserialize_matrix"))]
     data: DMatrix<f64>,
     nrows: usize
 }
@@ -38,7 +40,7 @@ impl EMatrix
             let growed_capacity = (3 * capacity) / 2; // capacity increased by a factor 1.5
             let new_capacity = std::cmp::max(required_size, growed_capacity);
             // Builds new matrix with more rows.
-            let mut new_data = DMatrix::from_element(new_capacity, self.data.ncols(), f64::NAN);
+            let mut new_data = DMatrix::zeros(new_capacity, self.data.ncols());
             new_data.index_mut((..self.nrows, ..)).copy_from(&self.as_matrix());
             self.data = new_data;
         }
@@ -62,6 +64,8 @@ impl EMatrix
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct EVector
 {
+    #[cfg_attr(feature = "friedrich_serde",
+               serde(deserialize_with = "crate::algebra::serialization::deserialize_vector"))]
     data: DVector<f64>,
     nrows: usize
 }
@@ -86,7 +90,7 @@ impl EVector
             let growed_capacity = (3 * capacity) / 2; // capacity increased by a factor 1.5
             let new_capacity = std::cmp::max(required_size, growed_capacity);
             // Builds new matrix with more rows.
-            let mut new_data = DVector::from_element(new_capacity, f64::NAN);
+            let mut new_data = DVector::zeros(new_capacity);
             new_data.index_mut((..self.nrows, ..)).copy_from(&self.as_vector());
             self.data = new_data;
         }

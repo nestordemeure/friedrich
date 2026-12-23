@@ -26,3 +26,11 @@ rand_distr = "0.6"
 ndarray = { version = "0.17", optional = true }
 serde = { version = "1.0", optional = true, features = ["derive"] }
 chrono = "0.4.31"
+
+[dev-dependencies]
+postcard = { version = "1", features = ["use-std"] }
+serde_json = "1.0"
+
+[[test]]
+name = "serialization"
+required-features = ["friedrich_serde"]
