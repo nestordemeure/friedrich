@@ -1,13 +1,5 @@
-#![allow(dead_code)]
-
-mod algebra;
-mod conversion;
-mod gaussian_process;
-mod parameters;
-
 use chrono::Duration;
-
-use crate::gaussian_process::GaussianProcess;
+use friedrich::gaussian_process::GaussianProcess;
 
 fn main()
 {
