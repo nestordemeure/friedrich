@@ -25,6 +25,7 @@ This implementation lets you:
 - predict the mean, variance and covariance matrix for given inputs
 - sample the distribution at a given position
 - save and load a trained model with [serde](https://serde.rs/)
+- define your own kernels, without having to write their gradient if you use the `friedrich_autodiff` feature
 
 (See the [todo.md](https://github.com/nestordemeure/friedrich/blob/master/todo.md) file to get up-to-date information on current developments.)
 

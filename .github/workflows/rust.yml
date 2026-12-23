@@ -10,7 +10,7 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - name: Clippy
-      run: cargo clippy --verbose -- -D warnings
+      run: cargo clippy --verbose --all-targets --all-features -- -D warnings
     - name: Install nightly (for rustfmt)
       run: rustup toolchain install nightly --component rustfmt
     - name: Format
@@ -21,3 +21,5 @@ jobs:
       run: cargo test --verbose
     - name: Run tests (ndarray feature)
       run: cargo test --verbose --features friedrich_ndarray
+    - name: Run tests (autodiff feature)
+      run: cargo test --verbose --features friedrich_autodiff

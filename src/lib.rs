@@ -21,6 +21,7 @@
 //! - Predict the mean, variance and covariance matrix for given inputs.
 //! - Sample the distribution at a given position.
 //! - Save and load a trained model with [serde](https://serde.rs/).
+//! - Define your own kernels, without having to write their gradient if you use the `friedrich_autodiff` feature.
 //!
 //! ## Inputs
 //!
