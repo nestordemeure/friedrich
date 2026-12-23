@@ -45,7 +45,8 @@ pub use crate::algebra::CholeskyError;
 use crate::conversion::Input;
 use crate::parameters::{kernel, kernel::Kernel, prior, prior::Prior};
 use chrono::Duration;
-use nalgebra::{Cholesky, DMatrix, DVector, Dyn};
+use nalgebra::{allocator::Allocator, storage::Storage, Cholesky, DMatrix, DVector, DefaultAllocator, Dim, Dyn,
+           Matrix, OMatrix};
 
 mod multivariate_normal;
 pub use multivariate_normal::MultivariateNormal;
@@ -193,15 +194,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         self.training_inputs.add_rows(&inputs);
         self.training_outputs.add_rows(&outputs);
         // add new rows to cholesky matrix
-        let nb_new_inputs = inputs.nrows();
-        let is_stable = add_rows_cholesky_cov_matrix(&mut self.covmat_cholesky,
-                                                     &self.training_inputs.as_matrix(),
-                                                     nb_new_inputs,
-                                                     &self.kernel,
-                                                     self.noise);
-        if !is_stable
+        match add_rows_cholesky_cov_matrix(&self.covmat_cholesky,
+                                           &self.training_inputs.as_matrix(),
+                                           &self.kernel,
+                                           self.noise)
         {
-            self.retrain().unwrap_or_else(|error| panic!("{error}"));
+            Some(covmat_cholesky) => self.covmat_cholesky = covmat_cholesky,
+            None => self.retrain().unwrap_or_else(|error| panic!("{error}"))
         }
     }
 
@@ -214,9 +213,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         // formula : -1/2 (transpose(output)*cov(train,train)^-1*output + log|cov(train,train)| + size(train)*log(2*pi))
 
         // How well do we fit the training data?
-        let output = self.training_outputs.as_vector();
         // transpose(ol)*ol = transpose(output)*cov(train,train)^-1*output
-        let ol = self.covmat_cholesky.l().solve_lower_triangular(&output).expect("likelihood : solve failed");
+        let ol = self.solve_l(&self.training_outputs.as_vector());
         let data_fit: f64 = ol.norm_squared();
 
         // penalizes complex models
@@ -234,6 +232,16 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     //----------------------------------------------------------------------------------------------
     // PREDICT
 
+    /// Computes `l^-1 * rhs` where `l` is the Cholesky decomposition of the training covariance.
+    fn solve_l<C: Dim, S: Storage<f64, Dyn, C>>(&self, rhs: &Matrix<f64, Dyn, C, S>) -> OMatrix<f64, Dyn, C>
+        where DefaultAllocator: Allocator<Dyn, C>
+    {
+        self.covmat_cholesky
+            .l_dirty()
+            .solve_lower_triangular(rhs)
+            .expect("The covariance matrix is singular.")
+    }
+
     /// Makes a prediction (the mean of the gaussian process) for each row of the input.
     pub fn predict<T: Input>(&self, inputs: &T) -> T::OutVector
     {
@@ -242,15 +250,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let inputs = T::to_dmatrix(inputs);
         assert_eq!(inputs.ncols(), self.training_inputs.as_matrix().ncols());
 
-        // computes weights to give each training sample
-        let mut weights = make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
-        self.covmat_cholesky.solve_mut(&mut weights);
+        let cov_train_inputs =
+            make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
+        let weights = self.covmat_cholesky.solve(&self.training_outputs.as_vector());
 
-        // computes prior for the given inputs
+        // cov_train_inputs.transpose() * weights + prior
         let mut prior = self.prior.prior(&inputs);
-
-        // weights.transpose() * &self.training_outputs + prior
-        prior.gemm_tr(1f64, &weights, &self.training_outputs.as_vector(), 1f64);
+        prior.gemv_tr(1f64, &cov_train_inputs, &weights, 1f64);
 
         T::from_dvector(&prior)
     }
@@ -269,19 +275,26 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
 
         // solve linear system
-        let kl = self.covmat_cholesky
-                     .l()
-                     .solve_lower_triangular(&cov_train_inputs)
-                     .expect("predict_covariance : solve failed");
+        let kl = self.solve_l(&cov_train_inputs);
 
-        // (cov_inputs_inputs - (kl.transpose() * kl)).diagonal()
+        T::from_dvector(&self.variances_from_kl(&inputs, &kl))
+    }
+
+    /// Computes the diagonal of `cov(input,input) - transpose(kl) * kl`.
+    fn variances_from_kl(&self, inputs: &DMatrix<f64>, kl: &DMatrix<f64>) -> DVector<f64>
+    {
         let variances = inputs.row_iter()
-                              .map(|row| self.kernel.kernel(&row, &row)) // variance of input points with themselves
-                              .zip(kl.column_iter().map(|col| col.norm_squared())) // diag(kl^T * kl)
-                              .map(|(base_cov, predicted_cov)| base_cov - predicted_cov);
-        let variances = DVector::<f64>::from_iterator(inputs.nrows(), variances);
+                              .zip(kl.column_iter())
+                              .map(|(row, col)| self.kernel.kernel(&row, &row) - col.norm_squared());
+        DVector::from_iterator(inputs.nrows(), variances)
+    }
 
-        T::from_dvector(&variances)
+    /// Computes the mean `prior + transpose(kl) * l^-1 * output`.
+    fn mean_from_kl(&self, inputs: &DMatrix<f64>, kl: &DMatrix<f64>) -> DVector<f64>
+    {
+        let mut mean = self.prior.prior(inputs);
+        mean.gemv_tr(1f64, kl, &self.solve_l(&self.training_outputs.as_vector()), 1f64);
+        mean
     }
 
     /// Predicts both the mean and the variance of the gaussian process for each row of the input.
@@ -304,36 +317,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let inputs = T::to_dmatrix(inputs);
         assert_eq!(inputs.ncols(), self.training_inputs.as_matrix().ncols());
 
-        // computes weights to give each training sample
         let cov_train_inputs =
             make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
-        let weights = self.covmat_cholesky.solve(&cov_train_inputs);
+        let kl = self.solve_l(&cov_train_inputs);
 
-        // ----- mean -----
-
-        // computes prior for the given inputs
-        let mut prior = self.prior.prior(&inputs);
-
-        // weights.transpose() * &self.training_outputs + prior
-        prior.gemm_tr(1f64, &weights, &self.training_outputs.as_vector(), 1f64);
-
-        let mean = T::from_dvector(&prior);
-
-        // ----- variance -----
-
-        // (cov_inputs_inputs - cov_train_inputs.transpose() * weights).diagonal()
-        let mut variances = DVector::<f64>::zeros(inputs.nrows());
-        for (i, input) in inputs.row_iter().enumerate()
-        {
-            let base_cov = self.kernel.kernel(&input, &input);
-            let predicted_cov = cov_train_inputs.column(i).dot(&weights.column(i));
-            variances[i] = base_cov - predicted_cov;
-        }
-
-        let variance = T::from_dvector(&variances);
-
-        // ----- result -----
-
+        let mean = T::from_dvector(&self.mean_from_kl(&inputs, &kl));
+        let variance = T::from_dvector(&self.variances_from_kl(&inputs, &kl));
         (mean, variance)
     }
 
@@ -351,10 +340,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let mut cov_inputs_inputs = make_covariance_matrix(&inputs, &inputs, &self.kernel);
 
         // solve linear system
-        let kl = self.covmat_cholesky
-                     .l()
-                     .solve_lower_triangular(&cov_train_inputs)
-                     .expect("predict_covariance : solve failed");
+        let kl = self.solve_l(&cov_train_inputs);
 
         // cov_inputs_inputs - (kl.transpose() * kl)
         cov_inputs_inputs.gemm_tr(-1f64, &kl, &kl, 1f64);
@@ -385,22 +371,16 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let inputs = T::to_dmatrix(inputs);
         assert_eq!(inputs.ncols(), self.training_inputs.as_matrix().ncols());
 
-        // compute the weights
         let cov_train_inputs =
             make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
-        let weights = self.covmat_cholesky.solve(&cov_train_inputs);
+        let kl = self.solve_l(&cov_train_inputs);
 
-        // computes covariance
-        let mut cov_inputs_inputs = make_covariance_matrix(&inputs, &inputs, &self.kernel);
-        let variances = cov_inputs_inputs.diagonal();
-        cov_inputs_inputs.gemm_tr(-1f64, &cov_train_inputs, &weights, 1f64);
-        let cov = cov_inputs_inputs;
+        // cov_inputs_inputs - (kl.transpose() * kl)
+        let mut cov = make_covariance_matrix(&inputs, &inputs, &self.kernel);
+        let variances = cov.diagonal();
+        cov.gemm_tr(-1f64, &kl, &kl, 1f64);
 
-        // computes the mean
-        let mut prior = self.prior.prior(&inputs);
-        prior.gemm_tr(1f64, &weights, &self.training_outputs.as_vector(), 1f64);
-        let mean = prior;
-
+        let mean = self.mean_from_kl(&inputs, &kl);
         MultivariateNormal::with_variances(mean, cov, &variances)
     }
 
@@ -449,25 +429,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             let training_outputs = training_outputs - self.prior.prior(&self.training_inputs.as_matrix());
             self.training_outputs.assign(&training_outputs);
             // NOTE: Adding and subtracting each time we fit a prior might be numerically unwise.
-
-            if !fit_kernel
-            {
-                // Retrains model from scratch.
-                self.retrain()?;
-            }
         }
 
         // Fit kernel and retrains model from scratch.
         if fit_kernel
         {
-            if self.kernel.is_scalable()
-            {
-                self.scaled_optimize_parameters(max_iter, convergence_fraction, max_time)?;
-            }
-            else
-            {
-                self.optimize_parameters(max_iter, convergence_fraction, max_time)?;
-            }
+            self.optimize_parameters(max_iter, convergence_fraction, max_time)?;
         }
         Ok(())
     }

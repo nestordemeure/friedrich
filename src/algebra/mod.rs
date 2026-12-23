@@ -109,7 +109,8 @@ pub fn make_cholesky(matrix: DMatrix<f64>,
                      variances: &DVector<f64>)
                      -> Result<Cholesky<f64, Dyn>, CholeskyError>
 {
-    if let Some(cholesky) = matrix.clone().cholesky().filter(|c| is_well_conditioned(c, variances))
+    if let Some(cholesky) =
+        matrix.clone().cholesky().filter(|c| is_well_conditioned(c, variances, variances.nrows()))
     {
         return Ok(cholesky);
     }
@@ -123,7 +124,8 @@ pub fn make_cholesky(matrix: DMatrix<f64>,
     {
         let mut jittered = matrix.clone();
         jittered.set_diagonal(&(&diagonal + &scales * 10f64.powi(exponent)));
-        if let Some(cholesky) = jittered.cholesky().filter(|c| is_well_conditioned(c, variances))
+        if let Some(cholesky) =
+            jittered.cholesky().filter(|c| is_well_conditioned(c, variances, variances.nrows()))
         {
             return Ok(cholesky);
         }
@@ -134,9 +136,10 @@ pub fn make_cholesky(matrix: DMatrix<f64>,
 
 /// Returns false if a pivot of the decomposition is not finite or is so small that it only contains rounding errors.
 /// `variances` gives the scale of the values that were used to compute each row of the matrix.
-fn is_well_conditioned(cholesky: &Cholesky<f64, Dyn>, variances: &DVector<f64>) -> bool
+/// `matrix_size` is the number of rows of the full matrix if only its last rows are given.
+fn is_well_conditioned(cholesky: &Cholesky<f64, Dyn>, variances: &DVector<f64>, matrix_size: usize) -> bool
 {
-    let tolerance = variances.nrows() as f64 * f64::EPSILON;
+    let tolerance = matrix_size as f64 * f64::EPSILON;
     cholesky.l_dirty()
             .diagonal()
             .iter()
@@ -144,74 +147,46 @@ fn is_well_conditioned(cholesky: &Cholesky<f64, Dyn>, variances: &DVector<f64>) 
             .all(|(l, v)| l.is_finite() && l * l > tolerance * v)
 }
 
-/// Add rows to the covariance matrix by updating its Cholesky decomposition in place.
+/// Adds rows to a covariance matrix by extending its Cholesky decomposition.
 /// This is a O(n²*c) operation where n is the number of rows of the covariance matrix and c the number of new rows.
-/// `all_inputs` is a matrix with one row per input, the `nb_new_inputs` last rows are the one we want to add.
+/// `all_inputs` is a matrix with one row per input, the last rows are the ones that are not in the decomposition.
 ///
-/// Returns false if the update is numerically unstable, the decomposition must then be computed from scratch.
-pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(covmat_cholesky: &mut Cholesky<f64, Dyn>,
+/// Returns `None` if the update is numerically unstable, the decomposition must then be computed from scratch.
+pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(cholesky: &Cholesky<f64, Dyn>,
                                                                           all_inputs: &SMatrix<S>,
-                                                                          nb_new_inputs: usize,
                                                                           kernel: &K,
                                                                           diagonal_noise: f64)
-                                                                          -> bool
+                                                                          -> Option<Cholesky<f64, Dyn>>
 {
-    // Extracts the number of old inputs and new inputs from full inputs.
-    let nb_old_inputs = all_inputs.nrows() - nb_new_inputs;
-    let new_inputs = all_inputs.rows(nb_old_inputs, nb_new_inputs);
+    // formula, for a matrix split in old and new rows :
+    // l = [[l_old, 0], [transpose(x), l_new]]
+    // x = l_old^-1 * cov(old,new)
+    // l_new = cholesky(cov(new,new) - transpose(x)*x)
+    let l_old = cholesky.l_dirty();
+    let nb_inputs = all_inputs.nrows();
+    let nb_old = l_old.nrows();
+    let nb_new = nb_inputs - nb_old;
+    let new_inputs = all_inputs.rows(nb_old, nb_new);
 
-    // Add samples one row at a time.
-    for (row_index, row) in new_inputs.row_iter().enumerate()
+    let mut x = make_covariance_matrix(&all_inputs.rows(0, nb_old), &new_inputs, kernel);
+    if !l_old.solve_lower_triangular_mut(&mut x)
     {
-        // Index where the column will be added in the Cholesky decomposition.
-        let col_index = nb_old_inputs + row_index;
-
-        // Computes the column, the covariance between the new row and previous rows.
-        let column_size = col_index + 1;
-        let mut new_column = DVector::<f64>::from_fn(column_size, |training_row_index, _| {
-            let training_row = all_inputs.row(training_row_index);
-            kernel.kernel(&training_row, &row)
-        });
-
-        // Add diagonal noise.
-        new_column[col_index] += diagonal_noise * diagonal_noise;
-
-        // Updates the cholesky decomposition with O(n²) operation.
-        *covmat_cholesky = covmat_cholesky.insert_column(col_index, new_column);
+        return None;
     }
 
-    let variances = DVector::<f64>::from_iterator(all_inputs.nrows(),
-                                                  all_inputs.row_iter().map(|x| {
-                                                                           kernel.kernel(&x, &x)
-                                                                           + diagonal_noise * diagonal_noise
-                                                                       }));
-    is_well_conditioned(covmat_cholesky, &variances)
-}
-
-/// Returns a vector with the gradient of the covariance matrix (which is a matrix) for each kernel parameter.
-pub fn make_gradient_covariance_matrices<S: Storage<f64, Dyn, Dyn>, K: Kernel>(inputs: &SMatrix<S>,
-                                                                               kernel: &K)
-                                                                               -> Vec<DMatrix<f64>>
-{
-    // Empty covariance matrices.
-    let mut covmatrices: Vec<_> =
-        (0..kernel.nb_parameters()).map(|_| {
-                                       DMatrix::<f64>::from_element(inputs.nrows(), inputs.nrows(), f64::NAN)
-                                   })
-                                   .collect();
-
-    // Computes the covariance for all the lower triangular matrix.
-    for (col_index, x) in inputs.row_iter().enumerate()
+    let mut covariance = make_covariance_matrix(&new_inputs, &new_inputs, kernel);
+    for i in 0..nb_new
     {
-        for (row_index, y) in inputs.row_iter().enumerate().skip(col_index)
-        {
-            for (&grad, mat) in kernel.gradient(&x, &y).iter().zip(covmatrices.iter_mut())
-            {
-                mat[(row_index, col_index)] = grad;
-                mat[(col_index, row_index)] = grad;
-            }
-        }
+        covariance[(i, i)] += diagonal_noise * diagonal_noise;
     }
+    let variances = covariance.diagonal();
+    covariance.gemm_tr(-1., &x, &x, 1.);
+    let l_new = covariance.cholesky().filter(|c| is_well_conditioned(c, &variances, nb_inputs))?;
 
-    covmatrices
+    let mut l = DMatrix::<f64>::zeros(nb_inputs, nb_inputs);
+    l.view_mut((0, 0), (nb_old, nb_old)).copy_from(l_old);
+    l.view_mut((nb_old, 0), (nb_new, nb_old)).tr_copy_from(&x);
+    l.view_mut((nb_old, nb_old), (nb_new, nb_new)).copy_from(l_new.l_dirty());
+    l.fill_upper_triangle(0., 1);
+    Some(Cholesky::pack_dirty(l))
 }

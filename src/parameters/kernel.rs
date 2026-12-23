@@ -120,6 +120,22 @@ fn fit_amplitude_var<S: Storage<f64, Dyn, U1>>(training_outputs: &SVector<S>) ->
     Some(training_outputs.variance()).filter(|&v| v > 0.)
 }
 
+/// Computes the squared distance between two row vectors.
+fn distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(x1: &SRowVector<S1>,
+                                                                          x2: &SRowVector<S2>)
+                                                                          -> f64
+{
+    if x1.len() < 8
+    {
+        // Faster for short vectors as it does not allocate.
+        x1.iter().zip(x2.iter()).map(|(a, b)| (a - b) * (a - b)).sum()
+    }
+    else
+    {
+        (x1 - x2).norm_squared()
+    }
+}
+
 //---------------------------------------------------------------------------------------
 // KERNEL COMBINAISON
 
@@ -558,7 +574,7 @@ impl Kernel for SquaredExp
         // Sanitize parameters.
         let ampl = self.ampl.abs();
         // Computes kernel.
-        let distance_squared = (x1 - x2).norm_squared();
+        let distance_squared = distance_squared(x1, x2);
         let x = -distance_squared / (2f64 * self.ls * self.ls);
         ampl * x.exp()
     }
@@ -571,7 +587,7 @@ impl Kernel for SquaredExp
         // Sanitize parameters.
         let ampl = self.ampl.abs();
         // Compute gradients.
-        let distance_squared = (x1 - x2).norm_squared();
+        let distance_squared = distance_squared(x1, x2);
         let exponential = (-distance_squared / (2f64 * self.ls * self.ls)).exp();
         let grad_ls = (distance_squared * ampl * exponential) / self.ls.powi(3);
         let grad_ampl = self.ampl.signum() * exponential;
@@ -663,7 +679,7 @@ impl Kernel for Exponential
         // sanitize parameters
         let ampl = self.ampl.abs();
         // compute kernel
-        let distance = (x1 - x2).norm();
+        let distance = distance_squared(x1, x2).sqrt();
         let x = -distance / (2f64 * self.ls * self.ls);
         ampl * x.exp()
     }
@@ -676,7 +692,7 @@ impl Kernel for Exponential
         // Sanitize parameters.
         let ampl = self.ampl.abs();
         // Compute gradients.
-        let distance = (x1 - x2).norm();
+        let distance = distance_squared(x1, x2).sqrt();
         let exponential = (-distance / (2f64 * self.ls * self.ls)).exp();
         let grad_ls = (distance * ampl * exponential) / self.ls.powi(3);
         let grad_ampl = self.ampl.signum() * exponential;
@@ -769,7 +785,7 @@ impl Kernel for Matern1
         let ampl = self.ampl.abs();
         let l = self.ls.abs();
         // compute kernel
-        let distance = (x1 - x2).norm();
+        let distance = distance_squared(x1, x2).sqrt();
         let x = (3f64).sqrt() * distance / l;
         ampl * (1f64 + x) * (-x).exp()
     }
@@ -783,7 +799,7 @@ impl Kernel for Matern1
         let ampl = self.ampl.abs();
         let l = self.ls.abs();
         // Compute gradient.
-        let distance = (x1 - x2).norm();
+        let distance = distance_squared(x1, x2).sqrt();
         let x = 3f64.sqrt() * distance / l;
         let grad_ls = (3. * ampl * distance.powi(2) * (-x).exp()) / (self.ls.powi(3));
         let grad_ampl = self.ampl.signum() * (1. + x) * (-x).exp();
@@ -876,7 +892,7 @@ impl Kernel for Matern2
         let ampl = self.ampl.abs();
         let l = self.ls.abs();
         // compute kernel
-        let distance = (x1 - x2).norm();
+        let distance = distance_squared(x1, x2).sqrt();
         let x = (5f64).sqrt() * distance / l;
         ampl * (1f64 + x + (5f64 * distance * distance) / (3f64 * l * l)) * (-x).exp()
     }
@@ -890,7 +906,7 @@ impl Kernel for Matern2
         let ampl = self.ampl.abs();
         let l = self.ls.abs();
         // Compute gradient.
-        let distance = (x1 - x2).norm();
+        let distance = distance_squared(x1, x2).sqrt();
         let x = (5f64).sqrt() * distance / l;
         let grad_ls = ampl * x.powi(2) * (1f64 + x) * (-x).exp() / (3f64 * self.ls);
         let grad_ampl =
@@ -1045,7 +1061,7 @@ impl Kernel for Multiquadric
                                                                     x2: &SRowVector<S2>)
                                                                     -> f64
     {
-        (x1 - x2).norm().hypot(self.c)
+        distance_squared(x1, x2).sqrt().hypot(self.c)
     }
 
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -1053,7 +1069,7 @@ impl Kernel for Multiquadric
                                                                       x2: &SRowVector<S2>)
                                                                       -> Vec<f64>
     {
-        let grad_c = self.c / (x1 - x2).norm().hypot(self.c);
+        let grad_c = self.c / distance_squared(x1, x2).sqrt().hypot(self.c);
         vec![grad_c]
     }
 
@@ -1117,7 +1133,7 @@ impl Kernel for RationalQuadratic
                                                                     x2: &SRowVector<S2>)
                                                                     -> f64
     {
-        let distance_squared = (x1 - x2).norm_squared();
+        let distance_squared = distance_squared(x1, x2);
         (1f64 + distance_squared / (2f64 * self.alpha * self.ls * self.ls)).powf(-self.alpha)
     }
 
@@ -1129,7 +1145,7 @@ impl Kernel for RationalQuadratic
         // Sanitize parameters.
         let l = self.ls.abs();
         // Compute gradient.
-        let distance_squared = (x1 - x2).norm_squared();
+        let distance_squared = distance_squared(x1, x2);
         let x = distance_squared / (2. * l.powi(2) * self.alpha);
         let log_term = x.ln_1p();
         let kernel = (-self.alpha * log_term).exp();
