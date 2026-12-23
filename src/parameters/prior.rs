@@ -161,19 +161,34 @@ impl Prior for LinearPrior
                                                                           training_inputs: &SMatrix<SM>,
                                                                           training_outputs: &SVector<SV>)
     {
-        // Solve linear system using an SVD decomposition.
-        let svd = training_inputs.clone()
-                                 .insert_column(0, 1.) // Add constant term for non-zero intercept.
-                                 .svd(true, true);
-        // Ignores the directions in which the inputs do not vary.
-        let epsilon = 1e-12 * svd.singular_values.max();
-        let weights = svd.solve(training_outputs, epsilon).expect("Linear prior fit : solve failed.");
+        // Centers and scales the inputs, otherwise a slope can be lost in the rounding errors of large inputs.
+        let mut inputs = training_inputs.clone_owned();
+        let means = DVector::from_iterator(inputs.ncols(), inputs.column_iter().map(|column| column.mean()));
+        let mut scales = DVector::zeros(inputs.ncols());
+        for (i, mut column) in inputs.column_iter_mut().enumerate()
+        {
+            let is_constant = column.iter().all(|&x| x == column[0]);
+            column.add_scalar_mut(-means[i]);
+            // A constant column has no influence, its mean can have a rounding error.
+            scales[i] = if is_constant { 0. } else { 1. / column.norm() };
+            column.scale_mut(scales[i]);
+        }
+
+        let mean_output = training_outputs.mean();
+        self.weights = DVector::zeros(inputs.ncols());
+        if inputs.ncols() > 0
+        {
+            // Solve linear system using an SVD decomposition.
+            let svd = inputs.svd(true, true);
+            // Ignores the directions in which the inputs do not vary.
+            let epsilon = 1e-12 * svd.singular_values.max();
+            let outputs = training_outputs.add_scalar(-mean_output);
+            let weights = svd.solve(&outputs, epsilon).expect("Linear prior fit : solve failed.");
+            self.weights = weights.component_mul(&scales);
+        }
+        self.intercept = mean_output - self.weights.dot(&means);
 
         // TODO This could use a faster QR decomposition, but nalgebra cannot solve non-square systems with it
         //  (https://github.com/dimforge/nalgebra/issues/672).
-
-        // Extracts weights and intercept.
-        self.intercept = weights[0];
-        self.weights = weights.remove_row(0);
     }
 }
