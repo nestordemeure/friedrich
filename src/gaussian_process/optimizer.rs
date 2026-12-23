@@ -13,7 +13,7 @@ use chrono::{Duration, Utc};
 use nalgebra::{DMatrix, DVector};
 
 use super::GaussianProcess;
-use crate::algebra::{output_variance, CholeskyError};
+use crate::algebra::{inverse_cholesky, output_variance, CholeskyError};
 use crate::parameters::{kernel::Kernel, prior::Prior};
 
 /// Computes the step that maximizes a quadratic approximation of the likelihood, reduced by a damping.
@@ -55,7 +55,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         // K = cov(train,train)
         // alpha = K^-1 * output
         // dp_i = gradient(K, step on parameter i)
-        let cov_inv = self.covmat_cholesky.inverse();
+        let cov_inv = inverse_cholesky(&self.covmat_cholesky);
         let alpha = self.covmat_cholesky.solve(&self.training_outputs.as_vector());
         // Derivative of each parameter for its step.
         let mut scales: Vec<_> =
@@ -222,12 +222,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let mut likelihood = self.likelihood();
         let largest_variance =
             self.covmat_cholesky.l().row_iter().map(|row| row.norm_squared()).fold(0., f64::max);
-        if self.noise > 0. && self.noise * self.noise < 1e-10 * largest_variance
+        let default_noise = 0.1 * output_variance(&self.training_outputs.as_vector()).sqrt();
+        if self.noise > 0. && default_noise > 0. && self.noise * self.noise < 1e-10 * largest_variance
         {
             // The steps cannot escape from a noise that is so small that rounding errors dominate.
             let mut new_parameters = self.get_all_parameters();
             let noise_index = new_parameters.len() - 1;
-            new_parameters[noise_index] = 0.1 * output_variance(&self.training_outputs.as_vector()).sqrt();
+            new_parameters[noise_index] = default_noise;
             likelihood = self.try_improve(&new_parameters, likelihood).unwrap_or(likelihood);
         }
         likelihood = self.rescale_covariance(likelihood);

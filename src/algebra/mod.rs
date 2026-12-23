@@ -164,6 +164,35 @@ fn is_well_conditioned(cholesky: &Cholesky<f64, Dyn>, variances: &DVector<f64>, 
             .all(|(l, v)| l.is_finite() && l * l > tolerance * v)
 }
 
+/// Computes the inverse of a matrix from its Cholesky decomposition.
+/// It is a lot faster than the function of nalgebra for large matrices, as it relies on matrix products.
+pub fn inverse_cholesky(cholesky: &Cholesky<f64, Dyn>) -> DMatrix<f64>
+{
+    let l_inv = inverse_lower_triangular(&cholesky.l());
+    // `tr_mul` is slower than a product for large matrices.
+    l_inv.transpose() * &l_inv
+}
+
+/// Computes the inverse of a lower triangular matrix, block by block.
+fn inverse_lower_triangular(l: &DMatrix<f64>) -> DMatrix<f64>
+{
+    let n = l.nrows();
+    if n <= 64
+    {
+        return l.solve_lower_triangular(&DMatrix::identity(n, n)).expect("The matrix is singular.");
+    }
+    // formula: [[a, 0], [b, c]]^-1 = [[a^-1, 0], [-c^-1 * b * a^-1, c^-1]]
+    let half = n / 2;
+    let a_inv = inverse_lower_triangular(&l.view((0, 0), (half, half)).into_owned());
+    let c_inv = inverse_lower_triangular(&l.view((half, half), (n - half, n - half)).into_owned());
+    let b_inv = -(&c_inv * (l.view((half, 0), (n - half, half)) * &a_inv));
+    let mut l_inv = DMatrix::zeros(n, n);
+    l_inv.view_mut((0, 0), (half, half)).copy_from(&a_inv);
+    l_inv.view_mut((half, half), (n - half, n - half)).copy_from(&c_inv);
+    l_inv.view_mut((half, 0), (n - half, half)).copy_from(&b_inv);
+    l_inv
+}
+
 /// Adds rows to a covariance matrix by extending its Cholesky decomposition.
 /// This is a O(n²*c) operation where n is the number of rows of the covariance matrix and c the number of new rows.
 /// `all_inputs` is a matrix with one row per input, the last rows are the ones that are not in the decomposition.
@@ -206,4 +235,23 @@ pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(choles
     l.view_mut((nb_old, nb_old), (nb_new, nb_new)).copy_from(l_new.l_dirty());
     l.fill_upper_triangle(0., 1);
     Some(Cholesky::pack_dirty(l))
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+
+    #[test]
+    fn inverse_cholesky_matches_nalgebra()
+    {
+        for n in [1, 2, 64, 65, 150]
+        {
+            let matrix = DMatrix::from_fn(n, n, |i, j| {
+                (-(i as f64 - j as f64).powi(2) / 50.).exp() + if i == j { 0.1 } else { 0. }
+            });
+            let cholesky = matrix.cholesky().unwrap();
+            assert!((inverse_cholesky(&cholesky) - cholesky.inverse()).amax() < 1e-10, "size {n}");
+        }
+    }
 }
