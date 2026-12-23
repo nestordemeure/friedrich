@@ -351,8 +351,26 @@ impl<T, U> Kernel for KernelProd<T, U>
                                                                             training_inputs: &SMatrix<SM>,
                                                                             training_outputs: &SVector<SV>)
     {
-        self.k1.heuristic_fit(training_inputs, training_outputs);
-        self.k2.heuristic_fit(training_inputs, training_outputs);
+        // Only one of the kernels should take the amplitude of the outputs.
+        let standard_deviation = training_outputs.variance().sqrt();
+        let normalized_outputs = if standard_deviation > 0.
+        {
+            training_outputs / standard_deviation
+        }
+        else
+        {
+            training_outputs.clone_owned()
+        };
+        if self.k1.is_scalable()
+        {
+            self.k1.heuristic_fit(training_inputs, training_outputs);
+            self.k2.heuristic_fit(training_inputs, &normalized_outputs);
+        }
+        else
+        {
+            self.k1.heuristic_fit(training_inputs, &normalized_outputs);
+            self.k2.heuristic_fit(training_inputs, training_outputs);
+        }
     }
 }
 
@@ -419,12 +437,12 @@ impl Linear
 /// Constructs the default Linear Kernel.
 ///
 /// The defaults are:
-/// - c = 0
+/// - c = 1
 impl Default for Linear
 {
     fn default() -> Linear
     {
-        Linear { c: 0f64 }
+        Linear { c: 1f64 }
     }
 }
 
@@ -498,17 +516,17 @@ impl Polynomial
     }
 }
 
-/// Construct a new polynomial kernel.
+/// Constructs the default Polynomial Kernel.
 ///
 /// The defaults are:
 /// - alpha = 1
-/// - c = 0
-/// - d = 1
+/// - c = 1
+/// - d = 2
 impl Default for Polynomial
 {
     fn default() -> Polynomial
     {
-        Polynomial { alpha: 1f64, c: 0f64, d: 1f64 }
+        Polynomial { alpha: 1f64, c: 1f64, d: 2f64 }
     }
 }
 
@@ -1153,6 +1171,14 @@ impl Kernel for InverseMultiquadric
     {
         self.c = parameters[0];
     }
+
+    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                            training_inputs: &SMatrix<SM>,
+                                                                            _training_outputs: &SVector<SV>)
+    {
+        // `c` is both a length scale and the inverse of the amplitude, this is a compromise that works well in practice.
+        self.c = fit_bandwidth_mean(training_inputs).map_or(self.c, |distance| distance / 2.);
+    }
 }
 
 //-----------------------------------------------
@@ -1234,6 +1260,13 @@ impl Kernel for RationalQuadratic
     {
         self.alpha = parameters[0];
         self.ls = parameters[1];
+    }
+
+    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                            training_inputs: &SMatrix<SM>,
+                                                                            _training_outputs: &SVector<SV>)
+    {
+        self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
     }
 }
 
@@ -1772,7 +1805,9 @@ impl Kernel for NeuralNetwork
                                                                             training_inputs: &SMatrix<SM>,
                                                                             training_outputs: &SVector<SV>)
     {
-        self.weight = fit_input_square(training_inputs).map_or(self.weight, |square| 1. / square);
+        // Large variances let the kernel start with sudden changes.
+        self.bias = 10.;
+        self.weight = fit_input_square(training_inputs).map_or(self.weight, |square| 10. / square);
         self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
 }
@@ -1833,7 +1868,7 @@ mod tests
     fn polynomial_gradient_is_finite_at_zero()
     {
         let zero = RowDVector::from_vec(vec![0.0]);
-        assert_eq!(Polynomial::default().gradient(&zero, &zero), vec![0.0, 1.0]);
+        assert_eq!(Polynomial::new(1.0, 0.0, 1.0).gradient(&zero, &zero), vec![0.0, 1.0]);
     }
 
     // The optimizer can make the length scale and the amplitude negative.

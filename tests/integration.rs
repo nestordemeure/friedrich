@@ -445,3 +445,35 @@ fn periodic_kernel_extrapolates()
     let prediction: f64 = gp.predict(&vec![8.5]);
     assert!((prediction - 1.0).abs() < 0.1, "got {prediction} with a period of {}", gp.kernel.period);
 }
+
+#[test]
+fn fits_do_not_depend_on_the_scale_of_the_data()
+{
+    use friedrich::kernel::{Constant, KernelArith, Matern2, RationalQuadratic};
+    let error = |scale_x: f64, scale_y: f64, use_product: bool| -> f64 {
+        let (inputs, outputs) = noisy_sine();
+        let inputs: Vec<Vec<f64>> = inputs.iter().map(|x| vec![scale_x * x[0]]).collect();
+        let outputs: Vec<f64> = outputs.iter().map(|y| scale_y * y).collect();
+        let builder = GaussianProcess::builder(inputs, outputs).fit_kernel().fit_prior();
+        let point = vec![scale_x * 1.1];
+        let prediction: f64 = if use_product
+        {
+            let kernel = KernelArith(Gaussian::default()) * KernelArith(Matern2::default());
+            builder.set_kernel(kernel).train().predict(&point)
+        }
+        else
+        {
+            let kernel = KernelArith(Constant::default()) * KernelArith(RationalQuadratic::default());
+            builder.set_kernel(kernel).train().predict(&point)
+        };
+        (prediction / scale_y - 1.1f64.sin()).abs()
+    };
+    for (scale_x, scale_y) in [(1.0, 1.0), (1000.0, 0.01), (0.001, 100.0)]
+    {
+        for use_product in [true, false]
+        {
+            let error = error(scale_x, scale_y, use_product);
+            assert!(error < 0.1, "scales {scale_x} {scale_y}, product {use_product}: error {error}");
+        }
+    }
+}
