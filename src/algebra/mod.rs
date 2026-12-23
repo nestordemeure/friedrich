@@ -57,11 +57,17 @@ impl std::fmt::Display for CholeskyError
 
 impl std::error::Error for CholeskyError {}
 
+/// Returns true if all the values are identical, up to rounding errors.
+pub fn is_constant<S: Storage<f64, Dyn, U1>>(values: &SVector<S>) -> bool
+{
+    values.max() - values.min() <= 1e-14 * values.amax()
+}
+
 /// Computes the variance of some outputs.
 /// It is exactly zero if they are identical, without rounding errors.
 pub fn output_variance<S: Storage<f64, Dyn, U1>>(outputs: &SVector<S>) -> f64
 {
-    if outputs.iter().all(|&output| output == outputs[0]) { 0. } else { outputs.variance() }
+    if is_constant(outputs) { 0. } else { outputs.variance() }
 }
 
 /// Computes a covariance matrix using a given kernel and two matrices.

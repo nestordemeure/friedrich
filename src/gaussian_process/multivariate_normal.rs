@@ -45,7 +45,8 @@ use std::marker::PhantomData;
 pub struct MultivariateNormal<T: Input>
 {
     mean: DVector<f64>,
-    cholesky_covariance: DMatrix<f64>,
+    /// Matrix whose product with its transpose is the covariance.
+    covariance_root: DMatrix<f64>,
     input_type: PhantomData<T>
 }
 
@@ -57,28 +58,41 @@ impl<T: Input> MultivariateNormal<T>
     pub fn new(mean: DVector<f64>, covariance: DMatrix<f64>) -> Self
     {
         let variances = covariance.diagonal();
-        Self::with_variances(mean, covariance, &variances)
+        // The Cholesky decomposition does not support a matrix full of zeros, which is its own decomposition.
+        let is_certain = covariance.iter().all(|&c| c == 0.);
+        let covariance_root = if is_certain
+        {
+            covariance
+        }
+        else
+        {
+            make_cholesky(covariance, &variances).expect("MultivariateNormal: Cholesky decomposition failed!")
+                                                 .unpack()
+        };
+        MultivariateNormal { mean, covariance_root, input_type: PhantomData }
     }
 
-    /// Same as `new` for a covariance that is the difference of larger values.
+    /// Same as `new` for a covariance that is the difference of larger values, its rounding errors can be large.
     /// `variances` gives the scale of those values.
     pub(super) fn with_variances(mean: DVector<f64>,
                                  covariance: DMatrix<f64>,
                                  variances: &DVector<f64>)
                                  -> Self
     {
-        // The Cholesky decomposition does not support a matrix full of zeros, which is its own decomposition.
-        let is_certain = covariance.iter().all(|&c| c == 0.);
-        let cholesky_covariance = if is_certain
+        assert!(covariance.iter().all(|c| c.is_finite()),
+                "MultivariateNormal: the covariance is not finite!");
+        let covariance_root = match make_cholesky(covariance.clone(), variances)
         {
-            covariance
-        }
-        else
-        {
-            make_cholesky(covariance, variances).expect("MultivariateNormal: Cholesky decomposition failed!")
-                                                .unpack()
+            Ok(cholesky) => cholesky.unpack(),
+            Err(_) =>
+            {
+                // Ignores the negative eigenvalues, which come from the rounding errors.
+                let eigen = covariance.symmetric_eigen();
+                let deviations = eigen.eigenvalues.map(|value| value.max(0.).sqrt());
+                eigen.eigenvectors * DMatrix::from_diagonal(&deviations)
+            }
         };
-        MultivariateNormal { mean, cholesky_covariance, input_type: PhantomData }
+        MultivariateNormal { mean, covariance_root, input_type: PhantomData }
     }
 
     /// Returns the mean of the distribution.
@@ -91,7 +105,7 @@ impl<T: Input> MultivariateNormal<T>
     pub fn sample<RNG: Rng>(&self, rng: &mut RNG) -> T::OutVector
     {
         let normal = DVector::from_fn(self.mean.nrows(), |_, _| rng.sample(StandardNormal));
-        let sample = &self.mean + &self.cholesky_covariance * normal;
+        let sample = &self.mean + &self.covariance_root * normal;
         T::from_dvector(&sample)
     }
 }

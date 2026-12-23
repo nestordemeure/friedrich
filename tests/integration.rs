@@ -364,8 +364,8 @@ fn sample_at_supports_singular_covariances()
 fn default_supports_degenerate_data()
 {
     let check = |inputs: &[f64], outputs: &[f64], expected: f64| {
-        let gp =
-            GaussianProcess::default(inputs.iter().map(|&x| vec![x]).collect::<Vec<_>>(), outputs.to_vec());
+        let gp = GaussianProcess::default(inputs.iter().map(|&x: &f64| vec![x]).collect::<Vec<_>>(),
+                                          outputs.to_vec());
         let prediction: f64 = gp.predict(&vec![1.0]);
         assert!((prediction - expected).abs() < 1e-3, "{inputs:?} {outputs:?}: got {prediction}");
     };
@@ -565,7 +565,7 @@ fn predictions_follow_every_update()
     // Compares with a model that is trained from scratch.
     let check =
         |gp: &GaussianProcess<Gaussian, friedrich::prior::ConstantPrior>, inputs: &[f64], outputs: &[f64]| {
-            let inputs: Vec<Vec<f64>> = inputs.iter().map(|&x| vec![x]).collect();
+            let inputs: Vec<Vec<f64>> = inputs.iter().map(|&x: &f64| vec![x]).collect();
             let expected = GaussianProcess::builder(inputs, outputs.to_vec()).set_kernel(*gp.kernel())
                                                                              .set_noise(gp.noise())
                                                                              .set_prior(gp.prior().clone())
@@ -1104,4 +1104,90 @@ fn on_columns_names_the_missing_column()
     let (inputs, outputs) = make_noisy_sine();
     let kernel = friedrich::kernel::OnColumns::new(vec![3], Gaussian::default());
     let _ = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).fit_kernel().try_train();
+}
+
+#[test]
+fn columns_that_are_constant_up_to_rounding_errors_are_ignored()
+{
+    use friedrich::kernel::GaussianArd;
+    use friedrich::prior::{LinearPrior, Prior};
+    use nalgebra::{DMatrix, DVector};
+    let inputs = DMatrix::from_column_slice(4, 1, &[0.3, 0.1 + 0.2, 0.3, 0.3]);
+    let mut prior = LinearPrior::default(1);
+    prior.fit(&inputs, &DVector::from_vec(vec![1., 2., 1., 1.]));
+    assert_eq!(prior.weights[0], 0.);
+    assert!((prior.intercept - 1.25).abs() < 1e-12);
+
+    let inputs: Vec<_> = (0..10).map(|i| vec![0.6 * i as f64, 0.1]).collect();
+    let outputs: Vec<_> = inputs.iter().map(|x| x[0].sin()).collect();
+    let gp = GaussianProcess::builder(inputs, outputs).set_kernel(GaussianArd::default())
+                                                      .fit_kernel()
+                                                      .fit_prior()
+                                                      .train();
+    assert!((gp.predict(&vec![2., 0.101]) - 2f64.sin()).abs() < 0.05, "{:?}", gp.kernel());
+}
+
+#[test]
+fn samples_can_be_drawn_from_an_ill_conditioned_model()
+{
+    let inputs: Vec<_> = [0.07556948046313106,
+                          -0.46275397082129466,
+                          0.2585495413798393,
+                          0.0942153396189116,
+                          0.052318427551008684,
+                          -0.2824028903557565,
+                          0.9961227856512294,
+                          0.3569007390845089,
+                          0.5781104767056391].iter()
+                                             .map(|&x: &f64| vec![x])
+                                             .collect();
+    let outputs: Vec<_> = inputs.iter().map(|x| (3. * x[0]).sin()).collect();
+    let points: Vec<_> = (0..200).map(|i| vec![-1. + 2. * i as f64 / 199.]).collect();
+    let exact = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_noise(0.)
+                                                                         .fit_kernel()
+                                                                         .fit_prior()
+                                                                         .train();
+    for gp in [GaussianProcess::default(inputs, outputs), exact]
+    {
+        let sample = gp.sample_at(&points).sample(&mut rand::rng());
+        for (x, y) in points.iter().zip(sample)
+        {
+            assert!((y - (3. * x[0]).sin()).abs() < 0.5, "at {x:?}: {y}");
+        }
+    }
+}
+
+#[test]
+fn small_noise_does_not_give_an_absurd_amplitude()
+{
+    use friedrich::kernel::Periodic;
+    let inputs: Vec<_> = (0..40).map(|i| vec![((i * 7919) % 600) as f64 - 300. + 0.01 * i as f64]).collect();
+    let outputs: Vec<_> = inputs.iter().map(|x| (x[0] / 100.).sin()).collect();
+    let gp = GaussianProcess::builder(inputs, outputs).set_kernel(Periodic::default())
+                                                      .set_noise(1e-6)
+                                                      .fit_kernel()
+                                                      .fit_prior()
+                                                      .train();
+    assert!(gp.kernel().ampl.abs() < 100., "{:?}", gp.kernel());
+}
+
+#[test]
+fn fit_does_not_depend_on_the_offset_of_the_outputs()
+{
+    use friedrich::kernel::Linear;
+    let fit = |offset: f64| {
+        let inputs: Vec<_> = (0..60).map(|i| vec![-3. + 0.1 * i as f64]).collect();
+        let outputs: Vec<_> =
+            (0..60).map(|i| offset + 2. * inputs[i][0] + 0.1 * (i as f64 * 1.7).sin()).collect();
+        GaussianProcess::builder(inputs, outputs).set_kernel(Linear::default())
+                                                 .fit_kernel()
+                                                 .fit_prior()
+                                                 .train()
+    };
+    let expected = fit(0.);
+    let gp = fit(1e6);
+    assert!((gp.likelihood() - expected.likelihood()).abs() < 0.1,
+            "{} instead of {}",
+            gp.likelihood(),
+            expected.likelihood());
 }

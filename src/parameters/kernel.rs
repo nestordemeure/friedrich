@@ -44,7 +44,7 @@
 //!
 //! This implementation is inspired by [rusty-machine's](https://github.com/AtheMathmo/rusty-machine/blob/master/src/learning/toolkit/kernel.rs).
 
-use crate::algebra::{output_variance, SMatrix, SRowVector, SVector};
+use crate::algebra::{is_constant, output_variance, SMatrix, SRowVector, SVector};
 use nalgebra::{storage::Storage, Dyn, MatrixView, U1};
 use std::ops::{Add, Mul};
 
@@ -135,7 +135,7 @@ pub trait Kernel: Default
 /// Provides a rough estimate for the bandwidth.
 ///
 /// Use the mean distance between points as a baseline for the bandwidth.
-/// Returns `None` if all the points are identical.
+/// Returns `None` if all the points are identical, up to rounding errors.
 fn fit_bandwidth_mean<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> Option<f64>
 {
     // Builds the sum of all distances between different samples.
@@ -154,7 +154,7 @@ fn fit_bandwidth_mean<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -
     let nb_distances = ((nb_samples * nb_samples - nb_samples) / 2) as f64;
 
     // Mean distance.
-    Some(sum_distances / nb_distances).filter(|&d| d > 0.)
+    Some(sum_distances / nb_distances).filter(|&d| d > 1e-14 * training_inputs.amax())
 }
 
 /// Outputs the variance of the outputs as a best guess of the amplitude.
@@ -211,8 +211,7 @@ fn fit_bandwidth_per_dimension<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMat
     training_inputs.column_iter()
                    .map(|column| {
                        // The mean squared difference between two values is two times the variance.
-                       let bandwidth = (2. * nb_dimensions * column.variance()).sqrt();
-                       if bandwidth > 0. { bandwidth } else { 1. }
+                       if is_constant(&column) { 1. } else { (2. * nb_dimensions * column.variance()).sqrt() }
                    })
                    .collect()
 }

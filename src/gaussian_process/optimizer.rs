@@ -219,22 +219,19 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let start: Vec<_> = self.kernel.get_parameters().iter().map(|p| p + 0.).collect();
         self.kernel.set_parameters(&start);
 
-        let mut likelihood = self.rescale_covariance(self.likelihood());
-        let mut parameters = self.get_all_parameters();
-        let noise_index = parameters.len() - 1;
+        let mut likelihood = self.likelihood();
         let largest_variance =
             self.covmat_cholesky.l().row_iter().map(|row| row.norm_squared()).fold(0., f64::max);
         if self.noise > 0. && self.noise * self.noise < 1e-10 * largest_variance
         {
             // The steps cannot escape from a noise that is so small that rounding errors dominate.
-            let mut new_parameters = parameters.clone();
+            let mut new_parameters = self.get_all_parameters();
+            let noise_index = new_parameters.len() - 1;
             new_parameters[noise_index] = 0.1 * output_variance(&self.training_outputs.as_vector()).sqrt();
-            if let Some(new_likelihood) = self.try_improve(&new_parameters, likelihood)
-            {
-                likelihood = new_likelihood;
-                parameters = new_parameters;
-            }
+            likelihood = self.try_improve(&new_parameters, likelihood).unwrap_or(likelihood);
         }
+        likelihood = self.rescale_covariance(likelihood);
+        let mut parameters = self.get_all_parameters();
         let (mut gradient, mut curvature, mut scales) = self.likelihood_derivatives(&parameters);
 
         // Maximum change of a parameter, reduced after a failure and increased after a success.

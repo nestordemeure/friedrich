@@ -209,9 +209,17 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     {
         // prepare kernel and noise values using heuristics
         // TODO how to detect if values have been entered by the user meaning that he does not want an heuristic ?
+        if self.should_fit_prior
+        {
+            self.prior.fit(&self.training_inputs, &self.training_outputs);
+        }
         if self.should_fit_kernel
         {
-            self.kernel.heuristic_fit(&self.training_inputs, &self.training_outputs);
+            // The kernel models what is left by the prior, unless it only contains rounding errors.
+            let residuals = &self.training_outputs - self.prior.prior(&self.training_inputs);
+            let is_negligible = residuals.amax() <= 1e-14 * self.training_outputs.amax();
+            let outputs = if is_negligible { &self.training_outputs } else { &residuals };
+            self.kernel.heuristic_fit(&self.training_inputs, outputs);
         }
 
         // Uses 10% of the standard deviation of the outputs if we know nothing on the noise.
@@ -237,12 +245,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
                                                          self.training_inputs,
                                                          self.training_outputs)?;
 
-        // Fits the model, if requested, on the training data.
-        gp.try_fit_parameters(self.should_fit_prior,
-                              self.should_fit_kernel,
-                              self.max_iter,
-                              self.tolerance,
-                              self.max_time)?;
+        // Fits the kernel, if requested, on the training data. The prior is already fitted.
+        gp.try_fit_parameters(false, self.should_fit_kernel, self.max_iter, self.tolerance, self.max_time)?;
 
         Ok(gp)
     }

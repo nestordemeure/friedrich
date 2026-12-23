@@ -23,7 +23,7 @@
 //!
 //! User-defined priors should implement the [`Prior`] trait.
 
-use crate::algebra::{SMatrix, SVector};
+use crate::algebra::{is_constant, SMatrix, SVector};
 use nalgebra::DVector;
 use nalgebra::{storage::Storage, Dyn, U1};
 
@@ -167,9 +167,9 @@ impl Prior for LinearPrior
         let mut scales = DVector::zeros(inputs.ncols());
         for (i, mut column) in inputs.column_iter_mut().enumerate()
         {
-            let is_constant = column.iter().all(|&x| x == column[0]);
+            let is_constant = is_constant(&column);
             column.add_scalar_mut(-means[i]);
-            // A constant column has no influence, its mean can have a rounding error.
+            // A constant column has no influence, only its rounding errors are left.
             scales[i] = if is_constant { 0. } else { 1. / column.norm() };
             column.scale_mut(scales[i]);
         }
