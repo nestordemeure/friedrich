@@ -40,7 +40,7 @@ pub type VectorSlice<'a> = Matrix<f64, Dyn, U1, ViewStorage<'a, f64, Dyn, U1, U1
 //-----------------------------------------------------------------------------
 // COVARIANCE MATRIX
 
-/// The Cholesky decomposition of the covariance matrix failed.
+/// The model cannot be trained, as the Cholesky decomposition of its covariance matrix failed or its outputs are not finite.
 ///
 /// The usual causes are values that are not finite, or a kernel that is not positive definite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,8 @@ impl std::fmt::Display for CholeskyError
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
     {
-        write!(f, "Cholesky decomposition failed, check the inputs and the kernel, or increase the noise")
+        write!(f,
+               "Cholesky decomposition failed, check the inputs, the outputs and the kernel, or increase the noise")
     }
 }
 

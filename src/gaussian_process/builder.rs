@@ -62,7 +62,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     /// The defaults are:
     /// - constant prior (0 unless fitted)
     /// - a gaussian kernel
-    /// - a noise of 10% of the standard deviation of the outputs, or zero if the noise of each sample is given
+    /// - a noise of 10% of the standard deviation of the outputs (or of the kernel if the outputs are identical), or zero if the noise of each sample is given
     /// - no parameter is fitted
     /// - a fit runs for a maximum of 100 iterations or one hour, and stops if no parameter changes by more than 5% in one iteration
     pub fn new<T: Input>(training_inputs: T, training_outputs: T::InVector) -> Self
@@ -114,6 +114,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
 
     /// Sets the noise of the gaussian process.
     /// It corresponds to the standard deviation of the noise in the outputs of the training set.
+    ///
+    /// A noise of zero is not modified by the fit, use it if the outputs are exact.
     pub fn set_noise(self, noise: f64) -> Self
     {
         assert!(noise >= 0.,
@@ -215,7 +217,14 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
         let default_noise = match self.sample_noises
         {
             Some(_) => 0.,
-            None => 0.1 * self.training_outputs.variance().sqrt()
+            None =>
+            {
+                let variance = self.training_outputs.variance();
+                // Identical outputs give no information, uses the amplitude of the kernel to keep a noise that can be fitted.
+                let first_input = self.training_inputs.row_iter().next();
+                let amplitude = || first_input.map_or(0., |x| self.kernel.kernel(&x, &x).abs());
+                0.1 * if variance == 0. { amplitude() } else { variance }.sqrt()
+            }
         };
         let noise = self.noise.unwrap_or(default_noise);
 

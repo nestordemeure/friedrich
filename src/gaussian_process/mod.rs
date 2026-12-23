@@ -121,6 +121,12 @@ fn check_sample_noises(sample_noises: &[f64], nb_samples: usize) -> DVector<f64>
     DVector::from_column_slice(sample_noises)
 }
 
+/// Returns an error if an output is not finite, as all the predictions would then be NaN.
+fn check_outputs(outputs: &DVector<f64>) -> Result<(), CholeskyError>
+{
+    if outputs.iter().all(|output| output.is_finite()) { Ok(()) } else { Err(CholeskyError) }
+}
+
 impl GaussianProcess<kernel::Gaussian, prior::ConstantPrior>
 {
     /// Returns a gaussian process with a Gaussian kernel and a constant prior, both fitted to the data.
@@ -215,14 +221,16 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                           training_outputs: DVector<f64>)
                           -> Result<Self, CholeskyError>
     {
+        assert_ne!(training_inputs.nrows(), 0, "The training requires at least one sample.");
+        assert_eq!(training_inputs.nrows(), training_outputs.nrows());
+        let training_outputs = training_outputs - prior.prior(&training_inputs);
+        check_outputs(&training_outputs)?;
         assert!(noise >= 0.,
                 "The noise parameter should be non-negative but we tried to set it to {}",
                 noise);
-        assert_ne!(training_inputs.nrows(), 0, "The training requires at least one sample.");
-        assert_eq!(training_inputs.nrows(), training_outputs.nrows());
         // converts training data into extendable matrix
         let training_inputs = EMatrix::new(training_inputs);
-        let training_outputs = EVector::new(training_outputs - prior.prior(&training_inputs.as_matrix()));
+        let training_outputs = EVector::new(training_outputs);
         // computes cholesky decomposition
         let covmat_cholesky = make_cholesky_cov_matrix(&training_inputs.as_matrix(), &kernel, |i| {
             noise_variance(noise, &sample_noises, i)
@@ -296,6 +304,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         assert!(noise >= 0.,
                 "The noise parameter should be non-negative but we tried to set it to {}",
                 noise);
+        // The model is trained on the residual of the prior.
+        let inputs = self.training_inputs.as_matrix();
+        let training_outputs =
+            self.training_outputs.as_vector() + self.prior.prior(&inputs) - prior.prior(&inputs);
+        check_outputs(&training_outputs)?;
+
         let previous_kernel = std::mem::replace(&mut self.kernel, kernel);
         let previous_noise = std::mem::replace(&mut self.noise, noise);
         if let Err(error) = self.retrain()
@@ -305,10 +319,6 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             return Err(error);
         }
 
-        // The model is trained on the residual of the prior.
-        let inputs = self.training_inputs.as_matrix();
-        let training_outputs =
-            self.training_outputs.as_vector() + self.prior.prior(&inputs) - prior.prior(&inputs);
         self.training_outputs.assign(&training_outputs);
         self.prior = prior;
         self.update_weights();
@@ -400,9 +410,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         {
             return Ok(());
         }
+        let outputs = outputs - self.prior.prior(&inputs);
+        check_outputs(&outputs)?;
         // grows the training matrix
         let nb_old_inputs = self.training_inputs.as_matrix().nrows();
-        let outputs = outputs - self.prior.prior(&inputs);
         self.training_inputs.add_rows(&inputs);
         self.training_outputs.add_rows(&outputs);
         // samples without a known noise have a value of zero

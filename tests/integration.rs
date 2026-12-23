@@ -771,3 +771,76 @@ fn variances_are_never_negative()
         }
     }
 }
+
+/// A sine with an alternating noise of 0.3.
+fn make_noisy_sine() -> (Vec<Vec<f64>>, Vec<f64>)
+{
+    let inputs: Vec<_> = (0..40).map(|i| vec![0.15 * i as f64]).collect();
+    let outputs = (0..40).map(|i| (0.15 * i as f64).sin() + if i % 2 == 0 { 0.3 } else { -0.3 }).collect();
+    (inputs, outputs)
+}
+
+#[test]
+fn noise_can_be_fitted_after_a_start_from_identical_outputs()
+{
+    let (inputs, outputs) = make_noisy_sine();
+    for nb_starts in [1, 2]
+    {
+        // The sine is zero for these inputs.
+        let start_inputs: Vec<_> = (1..=nb_starts).map(|i| vec![-std::f64::consts::PI * i as f64]).collect();
+        let mut gp = GaussianProcess::default(start_inputs, vec![0.0; nb_starts]);
+        gp.add_samples(&inputs, &outputs);
+        gp.fit_parameters(true, true, 1000, 0.001, chrono::Duration::seconds(60));
+        assert!((0.2..0.5).contains(&gp.noise()), "noise: {}", gp.noise());
+    }
+}
+
+#[test]
+fn zero_noise_is_not_fitted()
+{
+    let (inputs, outputs) = make_noisy_sine();
+    let gp = GaussianProcess::builder(inputs, outputs).set_noise(0.0).fit_kernel().train();
+    assert_eq!(gp.noise(), 0.0);
+}
+
+#[test]
+fn outputs_that_are_not_finite_are_rejected()
+{
+    use friedrich::prior::ConstantPrior;
+    let mut gp = make_gp();
+    let expected = gp.predict(&vec![2.5]);
+    for value in [f64::NAN, f64::INFINITY]
+    {
+        let inputs = vec![vec![0.0], vec![1.0], vec![2.0]];
+        let outputs = vec![1.0, value, 0.0];
+        assert!(GaussianProcess::builder(inputs.clone(), outputs.clone()).try_train().is_err());
+        assert!(GaussianProcess::builder(inputs.clone(), outputs.clone()).fit_kernel()
+                                                                         .fit_prior()
+                                                                         .try_train()
+                                                                         .is_err());
+        assert!(GaussianProcess::builder(inputs, outputs).set_noise(0.1).try_train().is_err());
+
+        assert!(gp.try_add_samples(&vec![1.5], &value).is_err());
+        assert!(gp.try_add_noisy_samples(&vec![1.5], &value, &[0.1]).is_err());
+        assert!(gp.try_set_parameters(ConstantPrior::new(value), *gp.kernel(), gp.noise()).is_err());
+        assert_eq!(gp.predict(&vec![2.5]), expected);
+    }
+}
+
+#[test]
+fn exponential_fit_does_not_depend_on_the_scale_of_the_inputs()
+{
+    let (inputs, outputs) = make_noisy_sine();
+    let likelihood = |scale: f64| {
+        let inputs: Vec<_> = inputs.iter().map(|x| vec![x[0] * scale]).collect();
+        GaussianProcess::builder(inputs, outputs.clone()).set_kernel(friedrich::kernel::Exponential::default())
+                                                         .fit_kernel()
+                                                         .train()
+                                                         .likelihood()
+    };
+    let expected = likelihood(1.0);
+    for scale in [1e-8, 1e8]
+    {
+        assert!((likelihood(scale) - expected).abs() < 1e-3);
+    }
+}
