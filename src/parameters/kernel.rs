@@ -987,7 +987,8 @@ impl Kernel for Exponential
                                                                             training_inputs: &SMatrix<SM>,
                                                                             training_outputs: &SVector<SV>)
     {
-        self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
+        // Two points at the mean distance have a similarity of exp(-1), the distance is divided by 2l².
+        self.ls = fit_bandwidth_mean(training_inputs).map_or(self.ls, |distance| (distance / 2.).sqrt());
         self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
 }
@@ -1595,6 +1596,8 @@ impl Kernel for Constant
 /// Multiply it by a [`Gaussian`] if the pattern changes slowly.
 ///
 /// The fit only improves the period locally, start from a value that is close to the expected one.
+/// The more repetitions the data contains, the closer it must be: with twelve repetitions, an error of 1% can already make the fit fail.
+/// Try several starting values and keep the model with the best [likelihood](crate::gaussian_process::GaussianProcess::likelihood) if you do not know the period.
 /// Predictions far from the training data need a precise period, use a smaller `convergence_fraction` in this case.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
