@@ -89,7 +89,7 @@ pub trait Kernel: Default
 
     /// Takes two equal length slices (row vector) and returns a scalar.
     ///
-    /// NOTE: The fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
+    /// NOTE: By default, the fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
     /// it is the duty of the function implementer to deal with them properly (such as using an absolute value).
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                     x1: &SRowVector<S1>,
@@ -98,7 +98,7 @@ pub trait Kernel: Default
 
     /// Takes two equal length slices (row vector) and returns a vector containing the derivative for each parameter, in the same order as `get_parameters`.
     ///
-    /// NOTE: The fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
+    /// NOTE: By default, the fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
     /// it is the duty of the function implementer to deal with them properly (such as using the absolute value of the parameter and multiplying its gradient by its original sign).
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                       x1: &SRowVector<S1>,
@@ -110,6 +110,15 @@ pub trait Kernel: Default
 
     /// Sets all the parameters of the kernel, in the same order as `get_parameters`.
     fn set_parameters(&mut self, parameters: &[f64]);
+
+    /// Optional, can the fit change the sign of this parameter? The index follows the order of `get_parameters`.
+    ///
+    /// By default, the fit multiplies the parameters by a positive factor, which is adapted to length scales and amplitudes.
+    /// Return `true` for a parameter such as a position, for which zero is not a special value.
+    fn can_change_sign(&self, _parameter: usize) -> bool
+    {
+        false
+    }
 
     /// Optional, sets the kernel parameters from the training data using fast heuristics.
     /// This is used as a starting point for the fit.
@@ -295,6 +304,15 @@ impl<T, U> Kernel for KernelSum<T, U>
         self.k2.set_parameters(&parameters[self.k1.nb_parameters()..]);
     }
 
+    fn can_change_sign(&self, parameter: usize) -> bool
+    {
+        match parameter.checked_sub(self.k1.nb_parameters())
+        {
+            None => self.k1.can_change_sign(parameter),
+            Some(parameter) => self.k2.can_change_sign(parameter)
+        }
+    }
+
     fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
                                                                             training_inputs: &SMatrix<SM>,
                                                                             training_outputs: &SVector<SV>)
@@ -388,6 +406,15 @@ impl<T, U> Kernel for KernelProd<T, U>
     {
         self.k1.set_parameters(&parameters[..self.k1.nb_parameters()]);
         self.k2.set_parameters(&parameters[self.k1.nb_parameters()..]);
+    }
+
+    fn can_change_sign(&self, parameter: usize) -> bool
+    {
+        match parameter.checked_sub(self.k1.nb_parameters())
+        {
+            None => self.k1.can_change_sign(parameter),
+            Some(parameter) => self.k2.can_change_sign(parameter)
+        }
     }
 
     fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
@@ -581,6 +608,11 @@ impl<K: Kernel> Kernel for OnColumns<K>
     fn set_parameters(&mut self, parameters: &[f64])
     {
         self.kernel.set_parameters(parameters)
+    }
+
+    fn can_change_sign(&self, parameter: usize) -> bool
+    {
+        self.kernel.can_change_sign(parameter)
     }
 
     fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,

@@ -7,6 +7,7 @@
 //! Instead, we use the *average information* which only requires its gradient, see [Average Information REML](https://doi.org/10.2307/2533274).
 //!
 //! The parameters are fitted in log-scale as their magnitude matters more than their precise value.
+//! The exceptions are the parameters that are zero or that can change sign.
 
 use chrono::{Duration, Utc};
 use nalgebra::{DMatrix, DVector};
@@ -14,13 +15,6 @@ use nalgebra::{DMatrix, DVector};
 use super::GaussianProcess;
 use crate::algebra::CholeskyError;
 use crate::parameters::{kernel::Kernel, prior::Prior};
-
-/// Applies a step to a parameter.
-/// It is in log-scale, which preserves the sign of the parameter, unless the parameter is zero.
-fn apply_step(parameter: f64, step: f64) -> f64
-{
-    if parameter == 0. { step } else { parameter * step.exp() }
-}
 
 /// Computes the step that maximizes a quadratic approximation of the likelihood, reduced by a damping.
 /// Returns an error if a value is not finite.
@@ -37,10 +31,23 @@ fn damped_step(gradient: &DVector<f64>,
 
 impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType>
 {
+    /// Can the fit change the sign of a parameter? The last one is the noise.
+    fn can_change_sign(&self, index: usize) -> bool
+    {
+        index < self.kernel.nb_parameters() && self.kernel.can_change_sign(index)
+    }
+
+    /// Is the parameter fitted in a linear scale?
+    fn is_linear(&self, index: usize, parameter: f64) -> bool
+    {
+        parameter == 0. || self.can_change_sign(index)
+    }
+
     /// Computes the gradient of the marginal log-likelihood and its curvature, for a step on each parameter.
     ///
     /// The last parameter is the noise.
-    fn likelihood_derivatives(&self, parameters: &[f64]) -> (DVector<f64>, DMatrix<f64>)
+    /// Also returns the derivative of each parameter for its step.
+    fn likelihood_derivatives(&self, parameters: &[f64]) -> (DVector<f64>, DMatrix<f64>, Vec<f64>)
     {
         // formulas:
         // gradient(i) = 1/2 ( transpose(alpha) * dp_i * alpha - trace(K^-1 * dp_i) )
@@ -50,8 +57,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         // dp_i = gradient(K, step on parameter i)
         let cov_inv = self.covmat_cholesky.inverse();
         let alpha = self.covmat_cholesky.solve(&self.training_outputs.as_vector());
-        // Derivative of a parameter for a step in log-scale.
-        let scales: Vec<_> = parameters.iter().map(|&p| if p == 0. { 1. } else { p }).collect();
+        // Derivative of each parameter for its step.
+        let mut scales: Vec<_> =
+            parameters.iter()
+                      .enumerate()
+                      .map(|(p, &parameter)| if self.is_linear(p, parameter) { 1. } else { parameter })
+                      .collect();
 
         // We only store dp_i * alpha and trace(K^-1 * dp_i), as the dp_i matrices would use a lot of memory.
         let mut products = DMatrix::<f64>::zeros(alpha.nrows(), parameters.len());
@@ -86,14 +97,28 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         for (p, &parameter) in parameters.iter().enumerate()
         {
             // Zero is the lower bound of most parameters, thus it can only increase.
-            if parameter == 0. && gradient[p] < 0.
+            if parameter == 0. && gradient[p] < 0. && !self.can_change_sign(p)
             {
                 gradient[p] = 0.;
                 products.column_mut(p).fill(0.);
             }
         }
-        let curvature = products.tr_mul(&self.covmat_cholesky.solve(&products)) / 2.;
-        (gradient, curvature)
+
+        let mut curvature = products.tr_mul(&self.covmat_cholesky.solve(&products)) / 2.;
+
+        // The curvature gives the scale of the parameters that are not in log-scale.
+        for (p, &parameter) in parameters.iter().enumerate()
+        {
+            if self.is_linear(p, parameter) && curvature[(p, p)].is_normal()
+            {
+                let scale = curvature[(p, p)].sqrt().recip().max(parameter.abs());
+                scales[p] = scale;
+                gradient[p] *= scale;
+                curvature.row_mut(p).scale_mut(scale);
+                curvature.column_mut(p).scale_mut(scale);
+            }
+        }
+        (gradient, curvature, scales)
     }
 
     /// Returns the parameters of the kernel followed by the noise.
@@ -190,7 +215,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         let mut likelihood = self.rescale_covariance(self.likelihood());
         let mut parameters = self.get_all_parameters();
-        let (mut gradient, mut curvature) = self.likelihood_derivatives(&parameters);
+        let (mut gradient, mut curvature, mut scales) = self.likelihood_derivatives(&parameters);
 
         // Maximum change of a parameter, reduced after a failure and increased after a success.
         let mut max_step = 0.1;
@@ -217,13 +242,25 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             }
 
             // Tests the new parameters.
-            let new_parameters: Vec<_> =
-                parameters.iter().zip(step.iter()).map(|(&p, &step)| apply_step(p, step)).collect();
+            let new_parameters: Vec<_> = parameters.iter()
+                                                   .zip(step.iter())
+                                                   .enumerate()
+                                                   .map(|(p, (&parameter, &step))| {
+                                                       if self.is_linear(p, parameter)
+                                                       {
+                                                           parameter + scales[p] * step
+                                                       }
+                                                       else
+                                                       {
+                                                           parameter * step.exp()
+                                                       }
+                                                   })
+                                                   .collect();
             if let Some(new_likelihood) = self.try_improve(&new_parameters, likelihood)
             {
                 likelihood = new_likelihood;
                 parameters = new_parameters;
-                (gradient, curvature) = self.likelihood_derivatives(&parameters);
+                (gradient, curvature, scales) = self.likelihood_derivatives(&parameters);
                 max_step = (max_step * 3.).min(1.);
             }
             else

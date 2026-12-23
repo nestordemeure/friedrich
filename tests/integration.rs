@@ -898,3 +898,90 @@ fn fit_of_an_invalid_kernel_keeps_reasonable_predictions()
         }
     }
 }
+
+/// A linear kernel around a center: k(x,y) = A (x-c)(y-c)
+#[derive(Clone, Debug)]
+struct Centered
+{
+    center: f64,
+    ampl: f64
+}
+
+impl Default for Centered
+{
+    fn default() -> Self
+    {
+        Centered { center: 0., ampl: 1. }
+    }
+}
+
+impl Kernel for Centered
+{
+    fn nb_parameters(&self) -> usize
+    {
+        2
+    }
+
+    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                    x1: &SRowVector<S1>,
+                                                                    x2: &SRowVector<S2>)
+                                                                    -> f64
+    {
+        self.ampl.abs() * (x1[0] - self.center) * (x2[0] - self.center)
+    }
+
+    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                      x1: &SRowVector<S1>,
+                                                                      x2: &SRowVector<S2>)
+                                                                      -> Vec<f64>
+    {
+        let (a, b) = (x1[0] - self.center, x2[0] - self.center);
+        vec![-self.ampl.abs() * (a + b), self.ampl.signum() * a * b]
+    }
+
+    fn get_parameters(&self) -> Vec<f64>
+    {
+        vec![self.center, self.ampl]
+    }
+
+    fn set_parameters(&mut self, parameters: &[f64])
+    {
+        self.center = parameters[0];
+        self.ampl = parameters[1];
+    }
+
+    fn can_change_sign(&self, parameter: usize) -> bool
+    {
+        parameter == 0
+    }
+}
+
+#[test]
+fn some_parameters_can_change_sign()
+{
+    use friedrich::kernel::{Constant, KernelArith, OnColumns};
+    let noise = |i: usize| if i.is_multiple_of(2) { 0.05 } else { -0.05 };
+    for scale in [1e-3, 1., 1e3]
+    {
+        for (start, center) in [(0.5, -0.4), (-0.5, 0.4), (0., -0.4), (0., 0.4)]
+        {
+            let inputs: Vec<_> = (0..30).map(|i| vec![(i as f64 / 15. - 1.) * scale]).collect();
+            let outputs: Vec<_> = (0..30).map(|i| 2. * (inputs[i][0] / scale - center) + noise(i)).collect();
+            let start = Centered { center: start * scale, ampl: 1. / (scale * scale) };
+
+            let mut gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(start.clone())
+                                                                                  .set_noise(0.1)
+                                                                                  .train();
+            gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+            let found = gp.kernel().center / scale;
+            assert!((found - center).abs() < 0.05, "scale {scale}: {found}, expected {center}");
+
+            // The combined kernels use the right index.
+            let kernel = KernelArith(Constant::default()) * KernelArith(OnColumns::new(vec![0], start));
+            let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(0.1).train();
+            gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+            let found = gp.kernel().get_parameters()[1] / scale;
+            assert!((found - center).abs() < 0.05, "combined, scale {scale}: {found}, expected {center}");
+        }
+    }
+}

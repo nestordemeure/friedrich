@@ -650,7 +650,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// The fit runs for a maximum of `max_iter` iterations and stops prematurely if the next one should improve the log-likelihood by less than `tolerance`
     /// or if it runs for more than `max_time`.
     ///
-    /// The fit does not change the sign of a parameter (a zero can only increase), and does not modify a noise of zero.
+    /// The fit does not modify a noise of zero, and does not change the sign of a parameter (a zero can only increase) unless [`Kernel::can_change_sign`] allows it.
     /// It finds a local optimum, which depends on the initial parameters.
     ///
     /// Good default values for `max_iter`, `tolerance` and `max_time` are `100`, `0.01` and `chrono::Duration::seconds(3600)` (one hour).

@@ -74,7 +74,7 @@ pub trait AutoDiffKernel<const N: usize>: Default
     ///
     /// Use the `parameters` argument and not the parameters stored in `self`, which are not differentiated.
     ///
-    /// NOTE: The fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
+    /// NOTE: By default, the fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
     /// it is the duty of the function implementer to deal with them properly (such as using an absolute value).
     ///
     /// The gradient is not finite where a function has no derivative, such as the square root of zero.
@@ -101,6 +101,12 @@ pub trait AutoDiffKernel<const N: usize>: Default
     fn rescale(&mut self, _scale: f64)
     {
         unimplemented!("Please implement the `rescale` function if you set `is_scalable` to true.")
+    }
+
+    /// See [`Kernel::can_change_sign`].
+    fn can_change_sign(&self, _parameter: usize) -> bool
+    {
+        false
     }
 
     /// See [`Kernel::heuristic_fit`].
@@ -164,6 +170,11 @@ impl<K: AutoDiffKernel<N>, const N: usize> Kernel for AutoDiff<K, N>
     fn set_parameters(&mut self, parameters: &[f64])
     {
         self.0.set_parameters(std::array::from_fn(|i| parameters[i]))
+    }
+
+    fn can_change_sign(&self, parameter: usize) -> bool
+    {
+        self.0.can_change_sign(parameter)
     }
 
     fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
