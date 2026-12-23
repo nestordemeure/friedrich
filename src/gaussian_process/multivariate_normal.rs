@@ -1,3 +1,4 @@
+use crate::algebra::make_cholesky;
 use crate::conversion::Input;
 use nalgebra::{DMatrix, DVector};
 use rand::{Rng, RngExt};
@@ -51,10 +52,24 @@ pub struct MultivariateNormal<T: Input>
 impl<T: Input> MultivariateNormal<T>
 {
     /// Produces a new multivariate gaussian with the given parameters.
+    ///
+    /// Panics if the covariance is not a covariance matrix or contains values that are not finite.
     pub fn new(mean: DVector<f64>, covariance: DMatrix<f64>) -> Self
     {
+        let variances = covariance.diagonal();
+        Self::with_variances(mean, covariance, &variances)
+    }
+
+    /// Same as `new` for a covariance that is the difference of larger values.
+    /// `variances` gives the scale of those values.
+    pub(super) fn with_variances(mean: DVector<f64>,
+                                 covariance: DMatrix<f64>,
+                                 variances: &DVector<f64>)
+                                 -> Self
+    {
         let cholesky_covariance =
-            covariance.cholesky().expect("MultivariateNormal: Cholesky decomposition failed!").unpack();
+            make_cholesky(covariance, variances).expect("MultivariateNormal: Cholesky decomposition failed!")
+                                                .unpack();
         MultivariateNormal { mean, cholesky_covariance, input_type: PhantomData }
     }
 

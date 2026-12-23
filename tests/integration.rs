@@ -322,3 +322,27 @@ fn repeated_fits_stay_finite_with_identical_inputs()
 {
     check_repeated_fits(|_| 1.0);
 }
+
+#[test]
+fn sample_at_supports_singular_covariances()
+{
+    let close_points: Vec<Vec<f64>> = (0..50).map(|i| vec![i as f64 * 0.05]).collect();
+    for noise in [0.1, 1e-3, 1e-9]
+    {
+        let inputs: Vec<Vec<f64>> = (0..6).map(|i| vec![i as f64 * 0.7]).collect();
+        let outputs: Vec<f64> = inputs.iter().map(|x| x[0].sin()).collect();
+        let gp = GaussianProcess::builder(inputs, outputs).set_noise(noise).train();
+
+        for points in [vec![vec![0.7]], vec![vec![1.0], vec![1.0]], close_points.clone()]
+        {
+            let means: Vec<f64> = gp.predict(&points);
+            let variances: Vec<f64> = gp.predict_variance(&points);
+            let sample = gp.sample_at(&points).sample(&mut rand::rng());
+            for i in 0..points.len()
+            {
+                let limit = 8.0 * variances[i].max(0.0).sqrt() + 1e-4;
+                assert!((sample[i] - means[i]).abs() < limit, "{} is too far from {}", sample[i], means[i]);
+            }
+        }
+    }
+}

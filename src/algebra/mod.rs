@@ -93,20 +93,33 @@ pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(
         covmatix[(col_index, col_index)] += diagonal_noise * diagonal_noise;
     }
 
-    let diagonal = covmatix.diagonal();
-    if let Some(cholesky) = covmatix.clone().cholesky().filter(|c| is_well_conditioned(c, &diagonal))
+    let variances = covmatix.diagonal();
+    make_cholesky(covmatix, &variances)
+}
+
+/// Computes the Cholesky decomposition of a covariance matrix.
+/// If the matrix is numerically singular, a small jitter is added to its diagonal.
+///
+/// `variances` gives the scale of the values that were used to compute each row of the matrix.
+/// It sets the size of the rounding errors and of the jitter.
+pub fn make_cholesky(matrix: DMatrix<f64>,
+                     variances: &DVector<f64>)
+                     -> Result<Cholesky<f64, Dyn>, CholeskyError>
+{
+    if let Some(cholesky) = matrix.clone().cholesky().filter(|c| is_well_conditioned(c, variances))
     {
         return Ok(cholesky);
     }
 
     // Adds the smallest jitter that makes the decomposition succeed.
-    let mean = diagonal.mean();
+    let diagonal = matrix.diagonal();
+    let mean = variances.mean();
     for exponent in -12..=-4
     {
         let jitter = mean * 10f64.powi(exponent);
-        let mut jittered = covmatix.clone();
+        let mut jittered = matrix.clone();
         jittered.set_diagonal(&diagonal.add_scalar(jitter));
-        if let Some(cholesky) = jittered.cholesky().filter(|c| is_well_conditioned(c, &diagonal))
+        if let Some(cholesky) = jittered.cholesky().filter(|c| is_well_conditioned(c, variances))
         {
             return Ok(cholesky);
         }
@@ -116,15 +129,15 @@ pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(
 }
 
 /// Returns false if a pivot of the decomposition is not finite or is so small that it only contains rounding errors.
-/// `diagonal` is the diagonal of the decomposed matrix.
-fn is_well_conditioned(cholesky: &Cholesky<f64, Dyn>, diagonal: &DVector<f64>) -> bool
+/// `variances` gives the scale of the values that were used to compute each row of the matrix.
+fn is_well_conditioned(cholesky: &Cholesky<f64, Dyn>, variances: &DVector<f64>) -> bool
 {
-    let tolerance = diagonal.nrows() as f64 * f64::EPSILON;
+    let tolerance = variances.nrows() as f64 * f64::EPSILON;
     cholesky.l_dirty()
             .diagonal()
             .iter()
-            .zip(diagonal.iter())
-            .all(|(l, d)| l.is_finite() && l * l > tolerance * d)
+            .zip(variances.iter())
+            .all(|(l, v)| l.is_finite() && l * l > tolerance * v)
 }
 
 /// Add rows to the covariance matrix by updating its Cholesky decomposition in place.
@@ -163,12 +176,12 @@ pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(covmat
         *covmat_cholesky = covmat_cholesky.insert_column(col_index, new_column);
     }
 
-    let diagonal = DVector::<f64>::from_iterator(all_inputs.nrows(),
-                                                 all_inputs.row_iter().map(|x| {
-                                                                          kernel.kernel(&x, &x)
-                                                                          + diagonal_noise * diagonal_noise
-                                                                      }));
-    is_well_conditioned(covmat_cholesky, &diagonal)
+    let variances = DVector::<f64>::from_iterator(all_inputs.nrows(),
+                                                  all_inputs.row_iter().map(|x| {
+                                                                           kernel.kernel(&x, &x)
+                                                                           + diagonal_noise * diagonal_noise
+                                                                       }));
+    is_well_conditioned(covmat_cholesky, &variances)
 }
 
 /// Returns a vector with the gradient of the covariance matrix (which is a matrix) for each kernel parameter.

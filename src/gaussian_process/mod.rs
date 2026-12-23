@@ -380,6 +380,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         // computes covariance
         let mut cov_inputs_inputs = make_covariance_matrix(&inputs, &inputs, &self.kernel);
+        let variances = cov_inputs_inputs.diagonal();
         cov_inputs_inputs.gemm_tr(-1f64, &cov_train_inputs, &weights, 1f64);
         let cov = cov_inputs_inputs;
 
@@ -388,7 +389,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         prior.gemm_tr(1f64, &weights, &self.training_outputs.as_vector(), 1f64);
         let mean = prior;
 
-        MultivariateNormal::new(mean, cov)
+        MultivariateNormal::with_variances(mean, cov, &variances)
     }
 
     //----------------------------------------------------------------------------------------------
