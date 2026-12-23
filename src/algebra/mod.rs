@@ -84,23 +84,23 @@ pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(
 {
     // Empty covariance matrix
     // The upper triangular part stays at zero.
-    // TODO It would be faster to start with an an uninitialized matrix but it would require unsafe.
-    let mut covmatix = DMatrix::<f64>::zeros(inputs.nrows(), inputs.nrows());
+    // TODO It would be faster to start with an uninitialized matrix but it would require unsafe.
+    let mut covmatrix = DMatrix::<f64>::zeros(inputs.nrows(), inputs.nrows());
 
     // computes the covariance for all the lower triangular matrix
     for (col_index, x) in inputs.row_iter().enumerate()
     {
         for (row_index, y) in inputs.row_iter().enumerate().skip(col_index)
         {
-            covmatix[(row_index, col_index)] = kernel.kernel(&x, &y);
+            covmatrix[(row_index, col_index)] = kernel.kernel(&x, &y);
         }
 
         // adds diagonal noise
-        covmatix[(col_index, col_index)] += noise_variance(col_index);
+        covmatrix[(col_index, col_index)] += noise_variance(col_index);
     }
 
-    let variances = covmatix.diagonal();
-    make_cholesky(covmatix, &variances)
+    let variances = covmatrix.diagonal();
+    make_cholesky(covmatrix, &variances)
 }
 
 /// Computes the Cholesky decomposition of a covariance matrix.

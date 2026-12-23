@@ -86,6 +86,7 @@ pub trait Kernel: Default
             panic!("You tried to rescale a Kernel that is not Scalable!")
         }
     }
+
     /// Takes two equal length slices (row vector) and returns a scalar.
     ///
     /// NOTE: Due to the optimization algorithm, this function might get illegal parameters (such as negative parameters),
@@ -213,6 +214,7 @@ fn scaled_distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>
                                                                                  ls: &[f64])
                                                                                  -> f64
 {
+    assert!(ls.len() <= x1.len(), "There are more length scales than input dimensions.");
     let distance_squared = x1.iter()
                              .zip(x2.iter())
                              .zip(ls.iter().copied().chain(std::iter::repeat(1.)))
@@ -222,7 +224,7 @@ fn scaled_distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>
 }
 
 //---------------------------------------------------------------------------------------
-// KERNEL COMBINAISON
+// KERNEL COMBINATION
 
 /// The sum of two kernels.
 ///
@@ -2286,6 +2288,14 @@ mod tests
         assert!((GaussianArd::new(vec![1.3, 1.3], 0.7).kernel(&x1, &x2) - gaussian).abs() < 1e-12);
         let matern = Matern2::new(1.3, 0.7).kernel(&x1, &x2);
         assert!((Matern2Ard::new(vec![1.3, 1.3], 0.7).kernel(&x1, &x2) - matern).abs() < 1e-12);
+    }
+
+    #[test]
+    #[should_panic(expected = "more length scales")]
+    fn ard_kernels_reject_extra_length_scales()
+    {
+        let x = RowDVector::from_vec(vec![0.5]);
+        GaussianArd::new(vec![1.0, 2.0], 1.0).gradient(&x, &x);
     }
 
     #[test]

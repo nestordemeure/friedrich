@@ -753,3 +753,21 @@ fn a_clone_is_independent()
     assert!(debug.contains("SquaredExp") && debug.contains("nb_samples: 5"), "{debug}");
     assert!(debug.len() < 300, "{debug}");
 }
+
+#[test]
+fn variances_are_never_negative()
+{
+    for nb_samples in [5, 10, 20, 40]
+    {
+        for ls in [0.3, 1.0, 3.0]
+        {
+            let inputs: Vec<_> = (0..nb_samples).map(|i| vec![i as f64 / 4.]).collect();
+            let outputs: Vec<_> = inputs.iter().map(|x| x[0].sin()).collect();
+            let gp = GaussianProcess::builder(inputs.clone(), outputs).set_kernel(Gaussian::new(ls, 1.0))
+                                                                      .set_noise(0.0)
+                                                                      .train();
+            assert!(gp.predict_variance(&inputs).iter().all(|&v| v >= 0.));
+            assert!(gp.predict_mean_variance(&inputs).1.iter().all(|&v| v >= 0.));
+        }
+    }
+}

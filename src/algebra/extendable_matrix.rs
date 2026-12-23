@@ -38,8 +38,8 @@ impl EMatrix
         if required_size > capacity
         {
             // Compute new capacity.
-            let growed_capacity = (3 * capacity) / 2; // capacity increased by a factor 1.5
-            let new_capacity = std::cmp::max(required_size, growed_capacity);
+            let grown_capacity = (3 * capacity) / 2; // capacity increased by a factor 1.5
+            let new_capacity = std::cmp::max(required_size, grown_capacity);
             // Builds new matrix with more rows.
             let mut new_data = DMatrix::zeros(new_capacity, self.data.ncols());
             new_data.index_mut((..self.nrows, ..)).copy_from(&self.as_matrix());
@@ -102,8 +102,8 @@ impl EVector
         if required_size > capacity
         {
             // Compute new capacity.
-            let growed_capacity = (3 * capacity) / 2; // capacity increased by a factor 1.5
-            let new_capacity = std::cmp::max(required_size, growed_capacity);
+            let grown_capacity = (3 * capacity) / 2; // capacity increased by a factor 1.5
+            let new_capacity = std::cmp::max(required_size, grown_capacity);
             // Builds new matrix with more rows.
             let mut new_data = DVector::zeros(new_capacity);
             new_data.index_mut((..self.nrows, ..)).copy_from(&self.as_vector());

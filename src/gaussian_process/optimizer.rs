@@ -56,7 +56,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Fit parameters using a gradient descent algorithm.
     ///
     /// Runs for a maximum of `max_iter` iterations (100 is a good default value).
-    /// Stops prematurely if all the components of the gradient go below `convergence_fraction` time the value of their respectively parameter (0.05 is a good default value).
+    /// Stops prematurely if no parameter changes by more than `convergence_fraction` times its value in one iteration (0.05 is a good default value).
     /// Stops prematurely if the runtime exceeds `max_time`.
     ///
     /// If the kernel is scalable, the kernel and the noise are rescaled at each step using the optimal magnitude.

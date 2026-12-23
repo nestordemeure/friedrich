@@ -460,7 +460,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let complexity_penalty: f64 =
             2. * self.covmat_cholesky.l_dirty().diagonal().iter().map(|d| d.ln()).sum::<f64>();
 
-        // rescales the output to make it independent of the number of samples
+        // normalizes the density of the gaussian distribution
         let n = self.training_inputs.as_matrix().nrows();
         let normalization_constant = (n as f64) * (2. * std::f64::consts::PI).ln();
 
@@ -529,12 +529,14 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         T::from_dvector(&self.variances_from_kl(&inputs, &kl))
     }
 
-    /// Computes the diagonal of `cov(input,input) - transpose(kl) * kl`.
+    /// Computes the diagonal of `cov(input,input) - transpose(kl) * kl`, which is never negative.
     fn variances_from_kl(&self, inputs: &DMatrix<f64>, kl: &DMatrix<f64>) -> DVector<f64>
     {
         let variances = inputs.row_iter()
                               .zip(kl.column_iter())
-                              .map(|(row, col)| self.kernel.kernel(&row, &row) - col.norm_squared());
+                              .map(|(row, col)| self.kernel.kernel(&row, &row) - col.norm_squared())
+                              // Rounding errors can give a negative value, a NaN is kept.
+                              .map(|variance| if variance < 0. { 0. } else { variance });
         DVector::from_iterator(inputs.nrows(), variances)
     }
 
@@ -574,7 +576,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
     /// Predicts the covariance matrix of the gaussian process for the rows of the input.
     ///
-    /// Its diagonal is the output of [`GaussianProcess::predict_variance`].
+    /// Its diagonal is the output of [`GaussianProcess::predict_variance`], up to rounding errors.
     pub fn predict_covariance<T: Input>(&self, inputs: &T) -> DMatrix<f64>
     {
         // formula : cov(input,input) - cov(input,train)*cov(train,train)^-1*cov(train,input)
