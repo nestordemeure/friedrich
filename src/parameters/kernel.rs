@@ -10,7 +10,7 @@
 //! This implementation is inspired by [rusty-machines'](https://github.com/AtheMathmo/rusty-machine/blob/master/src/learning/toolkit/kernel.rs).
 
 use crate::algebra::{SMatrix, SRowVector, SVector};
-use nalgebra::{storage::Storage, Dyn, U1};
+use nalgebra::{storage::Storage, Dyn, MatrixView, U1};
 use std::ops::{Add, Mul};
 
 //---------------------------------------------------------------------------------------
@@ -406,6 +406,143 @@ impl<T: Kernel, U: Kernel> Mul<KernelArith<T>> for KernelArith<U>
     fn mul(self, ker: KernelArith<T>) -> KernelProd<U, T>
     {
         KernelProd { k1: self.0, k2: ker.0 }
+    }
+}
+
+/// Applies a kernel to some of the columns of the input.
+///
+/// It lets you use a different kernel for each input:
+///
+/// ```rust
+/// # use friedrich::gaussian_process::GaussianProcess;
+/// # use friedrich::kernel::*;
+/// // The first column is a time, the second is a category.
+/// let inputs = vec![vec![0.1, 0.], vec![0.9, 1.], vec![2.1, 0.], vec![2.8, 1.]];
+/// let outputs = vec![1., 3., 0.5, 2.];
+///
+/// let time = OnColumns::new(vec![0], Gaussian::default());
+/// let category = OnColumns::new(vec![1], Hamming::default());
+/// let gp = GaussianProcess::builder(inputs, outputs).set_kernel(KernelArith(time) * KernelArith(category))
+///                                                   .fit_kernel()
+///                                                   .train();
+/// ```
+#[derive(Clone, Debug, Default)]
+#[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct OnColumns<K: Kernel>
+{
+    /// Indices of the columns, starting from zero. All the columns are used if it is empty.
+    pub columns: Vec<usize>,
+    /// Kernel applied to the columns.
+    pub kernel: K
+}
+
+impl<K: Kernel> OnColumns<K>
+{
+    /// Applies a kernel to the given columns, their indices start from zero.
+    pub fn new(columns: Vec<usize>, kernel: K) -> Self
+    {
+        OnColumns { columns, kernel }
+    }
+}
+
+/// Maximum number of columns that are copied without an allocation.
+const MAX_STACK_COLUMNS: usize = 8;
+
+/// Copies some columns of a row, `buffer` is used if it is large enough.
+fn select_columns<'a, S: Storage<f64, U1, Dyn>>(row: &SRowVector<S>,
+                                                columns: &[usize],
+                                                buffer: &'a mut [f64; MAX_STACK_COLUMNS],
+                                                allocated: &'a mut Vec<f64>)
+                                                -> MatrixView<'a, f64, U1, Dyn>
+{
+    let nb_columns = columns.len();
+    let values = if nb_columns <= MAX_STACK_COLUMNS
+    {
+        &mut buffer[..nb_columns]
+    }
+    else
+    {
+        allocated.resize(nb_columns, 0.);
+        allocated.as_mut_slice()
+    };
+    for (value, &column) in values.iter_mut().zip(columns)
+    {
+        *value = row[column];
+    }
+    MatrixView::from_slice_generic(values, U1, Dyn(nb_columns))
+}
+
+impl<K: Kernel> Kernel for OnColumns<K>
+{
+    fn nb_parameters(&self) -> usize
+    {
+        self.kernel.nb_parameters()
+    }
+
+    fn is_scalable(&self) -> bool
+    {
+        self.kernel.is_scalable()
+    }
+
+    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                    x1: &SRowVector<S1>,
+                                                                    x2: &SRowVector<S2>)
+                                                                    -> f64
+    {
+        if self.columns.is_empty()
+        {
+            return self.kernel.kernel(x1, x2);
+        }
+        let (mut buffer1, mut buffer2) = ([0.; MAX_STACK_COLUMNS], [0.; MAX_STACK_COLUMNS]);
+        let (mut allocated1, mut allocated2) = (Vec::new(), Vec::new());
+        let x1 = select_columns(x1, &self.columns, &mut buffer1, &mut allocated1);
+        let x2 = select_columns(x2, &self.columns, &mut buffer2, &mut allocated2);
+        self.kernel.kernel(&x1, &x2)
+    }
+
+    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                      x1: &SRowVector<S1>,
+                                                                      x2: &SRowVector<S2>)
+                                                                      -> Vec<f64>
+    {
+        if self.columns.is_empty()
+        {
+            return self.kernel.gradient(x1, x2);
+        }
+        let (mut buffer1, mut buffer2) = ([0.; MAX_STACK_COLUMNS], [0.; MAX_STACK_COLUMNS]);
+        let (mut allocated1, mut allocated2) = (Vec::new(), Vec::new());
+        let x1 = select_columns(x1, &self.columns, &mut buffer1, &mut allocated1);
+        let x2 = select_columns(x2, &self.columns, &mut buffer2, &mut allocated2);
+        self.kernel.gradient(&x1, &x2)
+    }
+
+    fn rescale(&mut self, scale: f64)
+    {
+        self.kernel.rescale(scale)
+    }
+
+    fn get_parameters(&self) -> Vec<f64>
+    {
+        self.kernel.get_parameters()
+    }
+
+    fn set_parameters(&mut self, parameters: &[f64])
+    {
+        self.kernel.set_parameters(parameters)
+    }
+
+    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                            training_inputs: &SMatrix<SM>,
+                                                                            training_outputs: &SVector<SV>)
+    {
+        if self.columns.is_empty()
+        {
+            self.kernel.heuristic_fit(training_inputs, training_outputs)
+        }
+        else
+        {
+            self.kernel.heuristic_fit(&training_inputs.select_columns(&self.columns), training_outputs)
+        }
     }
 }
 
@@ -1409,6 +1546,7 @@ impl Kernel for Constant
 /// Multiply it by a [`Gaussian`] if the pattern changes slowly.
 ///
 /// The fit only improves the period locally, start from a value that is close to the expected one.
+/// Predictions far from the training data need a precise period, use a smaller `convergence_fraction` in this case.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Periodic
@@ -1851,6 +1989,112 @@ impl Kernel for NeuralNetwork
     }
 }
 
+//-----------------------------------------------
+
+/// The Hamming Kernel.
+///
+/// k(x,y) = A exp(-n / l)
+///
+/// Where A is the amplitude, l the length scale and n the number of input dimensions that are different.
+///
+/// Use it for categories, such as colors, that are encoded as numbers whose order has no meaning.
+/// Combine it with [`OnColumns`] if only some of the inputs are categories.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct Hamming
+{
+    /// The length scale of the kernel.
+    pub ls: f64,
+    /// The amplitude of the kernel.
+    pub ampl: f64
+}
+
+impl Hamming
+{
+    /// Constructs a new Hamming kernel.
+    pub fn new(ls: f64, ampl: f64) -> Hamming
+    {
+        Hamming { ls, ampl }
+    }
+}
+
+/// Constructs the default Hamming kernel.
+///
+/// The defaults are:
+/// - ls = 1
+/// - ampl = 1
+impl Default for Hamming
+{
+    fn default() -> Hamming
+    {
+        Hamming { ls: 1f64, ampl: 1f64 }
+    }
+}
+
+/// Counts the dimensions that are different.
+fn nb_differences<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(x1: &SRowVector<S1>,
+                                                                        x2: &SRowVector<S2>)
+                                                                        -> f64
+{
+    x1.iter().zip(x2.iter()).filter(|(a, b)| a != b).count() as f64
+}
+
+impl Kernel for Hamming
+{
+    fn nb_parameters(&self) -> usize
+    {
+        2
+    }
+
+    fn is_scalable(&self) -> bool
+    {
+        true
+    }
+
+    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                    x1: &SRowVector<S1>,
+                                                                    x2: &SRowVector<S2>)
+                                                                    -> f64
+    {
+        self.ampl.abs() * (-nb_differences(x1, x2) / self.ls.abs()).exp()
+    }
+
+    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                      x1: &SRowVector<S1>,
+                                                                      x2: &SRowVector<S2>)
+                                                                      -> Vec<f64>
+    {
+        let nb_differences = nb_differences(x1, x2);
+        let exponential = (-nb_differences / self.ls.abs()).exp();
+        let grad_ls = self.ls.signum() * self.ampl.abs() * exponential * nb_differences / self.ls.powi(2);
+        let grad_ampl = self.ampl.signum() * exponential;
+        vec![grad_ls, grad_ampl]
+    }
+
+    fn rescale(&mut self, scale: f64)
+    {
+        self.ampl *= scale;
+    }
+
+    fn get_parameters(&self) -> Vec<f64>
+    {
+        vec![self.ls, self.ampl]
+    }
+
+    fn set_parameters(&mut self, parameters: &[f64])
+    {
+        self.ls = parameters[0];
+        self.ampl = parameters[1];
+    }
+
+    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                            _training_inputs: &SMatrix<SM>,
+                                                                            training_outputs: &SVector<SV>)
+    {
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -1978,6 +2222,8 @@ mod tests
             check_gradient("Periodic", Periodic::new(sign * 1.3, sign * 1.7, sign * 0.7));
             check_gradient("GaussianArd", GaussianArd::new(vec![sign * 1.3, 0.4], sign * 0.7));
             check_gradient("Matern2Ard", Matern2Ard::new(vec![sign * 1.3, 0.4], sign * 0.7));
+            check_gradient("Hamming", Hamming::new(sign * 1.3, sign * 0.7));
+            check_gradient("OnColumns", OnColumns::new(vec![0], Periodic::new(sign * 1.3, 1.7, 0.7)));
             check_gradient("NeuralNetwork", NeuralNetwork::new(sign * 0.6, sign * 1.3, sign * 0.7));
         }
     }
@@ -2006,6 +2252,10 @@ mod tests
     fn check_covariance<K: Kernel>(name: &str, kernel: K)
     {
         let inputs = DMatrix::from_fn(25, 2, |i, j| ((i * (7 + 6 * j)) % 25) as f64 / 5. - 2.4);
+        let categories = DMatrix::from_fn(25, 2, |i, j| ((i / (1 + 3 * j)) % 3) as f64);
+        let all_inputs =
+            DMatrix::from_fn(25, 4, |i, j| if j < 2 { inputs[(i, j)] } else { categories[(i, j - 2)] });
+        let inputs = if name == "Hamming" { all_inputs } else { inputs };
         let covariance = make_covariance_matrix(&inputs, &inputs, &kernel);
         let eigenvalues = covariance.symmetric_eigenvalues();
         assert!(eigenvalues.min() > -1e-10 * eigenvalues.max(), "{name}: eigenvalue {}", eigenvalues.min());
@@ -2026,6 +2276,26 @@ mod tests
         check_covariance("Periodic", Periodic::new(1.3, 1.7, 0.7));
         check_covariance("GaussianArd", GaussianArd::new(vec![1.3, 0.4], 0.7));
         check_covariance("Matern2Ard", Matern2Ard::new(vec![1.3, 0.4], 0.7));
+        check_covariance("Hamming", OnColumns::new(vec![2, 3], Hamming::new(1.3, 0.7)));
+        check_covariance("OnColumns", OnColumns::new(vec![1], Matern2::new(1.3, 0.7)));
         check_covariance("NeuralNetwork", NeuralNetwork::new(0.6, 1.3, 0.7));
+    }
+
+    #[test]
+    fn on_columns_only_uses_the_given_columns()
+    {
+        let x1 = RowDVector::from_fn(12, |_, j| j as f64 * 0.1);
+        let x2 = RowDVector::from_fn(12, |_, j| (j * j) as f64 * 0.02);
+        // With and without an allocation.
+        for columns in [vec![3, 1], (1..11).collect::<Vec<_>>()]
+        {
+            let select = |x: &RowDVector<f64>| RowDVector::from_fn(columns.len(), |_, j| x[columns[j]]);
+            let kernel = GaussianArd::new((0..columns.len()).map(|i| 1. + i as f64).collect(), 0.7);
+            let on_columns = OnColumns::new(columns.clone(), kernel.clone());
+            assert_eq!(on_columns.kernel(&x1, &x2), kernel.kernel(&select(&x1), &select(&x2)));
+            assert_eq!(on_columns.gradient(&x1, &x2), kernel.gradient(&select(&x1), &select(&x2)));
+        }
+        let kernel = Gaussian::new(1.3, 0.7);
+        assert_eq!(OnColumns::new(vec![], kernel).kernel(&x1, &x2), kernel.kernel(&x1, &x2));
     }
 }

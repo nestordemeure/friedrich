@@ -490,6 +490,36 @@ fn fits_do_not_depend_on_the_scale_of_the_data()
 }
 
 #[test]
+fn each_column_can_have_its_own_kernel()
+{
+    use friedrich::kernel::{GaussianArd, Hamming, KernelArith, OnColumns, Periodic};
+    // Periodic in the first column, with an offset that depends on the category in the second.
+    let f = |x: f64, category: usize| (std::f64::consts::PI * x).sin() + [0.0, 3.0, 1.0][category];
+    let inputs: Vec<Vec<f64>> = (0..45).map(|i| vec![(i * 17 % 45) as f64 * 0.1, (i % 3) as f64]).collect();
+    let outputs: Vec<f64> = inputs.iter().map(|x| f(x[0], x[1] as usize)).collect();
+
+    let time = OnColumns::new(vec![0], Periodic::new(1.0, 2.0, 1.0));
+    let category = OnColumns::new(vec![1], Hamming::default());
+    let gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(KernelArith(time)
+                                                                                  + KernelArith(category))
+                                                                      .fit_kernel()
+                                                                      .fit_prior()
+                                                                      .train();
+    for category in 0..3
+    {
+        let prediction: f64 = gp.predict(&vec![2.25, category as f64]);
+        let expected = f(2.25, category);
+        assert!((prediction - expected).abs() < 0.05,
+                "category {category}: got {prediction}, not {expected}");
+    }
+
+    // The length scales match the number of selected columns.
+    let ard = OnColumns::new(vec![0], GaussianArd::default());
+    let gp = GaussianProcess::builder(inputs, outputs).set_kernel(ard).fit_kernel().train();
+    assert_eq!(gp.kernel.kernel.ls.len(), 1);
+}
+
+#[test]
 fn a_fit_never_reduces_the_likelihood()
 {
     use friedrich::kernel::Periodic;
