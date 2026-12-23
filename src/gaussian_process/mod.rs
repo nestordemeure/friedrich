@@ -57,8 +57,14 @@ pub use builder::GaussianProcessBuilder;
 
 mod optimizer;
 
+#[cfg(feature = "friedrich_serde")]
+mod saved;
+
 /// A gaussian process that can be used to make predictions based on its training data.
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "friedrich_serde",
+           serde(try_from = "saved::SavedGaussianProcess<KernelType, PriorType>",
+                 bound(deserialize = "KernelType: serde::Deserialize<'de>, PriorType: serde::Deserialize<'de>")))]
 pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
 {
     /// Value to which the process will regress in the absence of information.
@@ -68,15 +74,16 @@ pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
     /// Standard deviation of the noise of the outputs, as provided by the user or deduced by the optimizer.
     pub noise: f64,
     #[cfg(feature = "friedrich_serde")]
-    #[serde(rename = "cholesky_epsilon", default)]
+    #[serde(rename = "cholesky_epsilon")]
     unused_option: crate::algebra::serialization::UnusedOption,
     /// Data used for the training.
     training_inputs: EMatrix,
     training_outputs: EVector,
     /// Cholesky decomposition of the covariance matrix trained on the current data points.
-    #[cfg_attr(feature = "friedrich_serde",
-               serde(deserialize_with = "crate::algebra::serialization::deserialize_cholesky"))]
-    covmat_cholesky: Cholesky<f64, Dyn>
+    covmat_cholesky: Cholesky<f64, Dyn>,
+    /// Product of the inverse of the covariance matrix and of the outputs, stored to speed up the predictions.
+    #[cfg_attr(feature = "friedrich_serde", serde(skip_serializing))]
+    weights: DVector<f64>
 }
 
 impl GaussianProcess<kernel::Gaussian, prior::ConstantPrior>
@@ -165,6 +172,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let training_outputs = EVector::new(training_outputs - prior.prior(&training_inputs.as_matrix()));
         // computes cholesky decomposition
         let covmat_cholesky = make_cholesky_cov_matrix(&training_inputs.as_matrix(), &kernel, noise)?;
+        let weights = covmat_cholesky.solve(&training_outputs.as_vector());
         Ok(GaussianProcess { prior,
                              kernel,
                              noise,
@@ -172,7 +180,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                              unused_option: Default::default(),
                              training_inputs,
                              training_outputs,
-                             covmat_cholesky })
+                             covmat_cholesky,
+                             weights })
     }
 
     /// Adds new samples to the model.
@@ -190,13 +199,27 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// // Adds several samples.
     /// gp.add_samples(&vec![vec![0.], vec![5.]], &vec![2.0, -2.0]);
     /// ```
+    ///
+    /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_add_samples`].
     pub fn add_samples<T: Input>(&mut self, inputs: &T, outputs: &T::InVector)
+    {
+        self.try_add_samples(inputs, outputs).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Same as [`GaussianProcess::add_samples`] but returns an error if the Cholesky decomposition fails.
+    ///
+    /// After an error, the model is unchanged.
+    pub fn try_add_samples<T: Input>(&mut self,
+                                     inputs: &T,
+                                     outputs: &T::InVector)
+                                     -> Result<(), CholeskyError>
     {
         let inputs = T::to_dmatrix(inputs);
         let outputs = T::to_dvector(outputs);
         assert_eq!(inputs.nrows(), outputs.nrows());
         assert_eq!(inputs.ncols(), self.training_inputs.as_matrix().ncols());
         // grows the training matrix
+        let nb_old_inputs = self.training_inputs.as_matrix().nrows();
         let outputs = outputs - self.prior.prior(&inputs);
         self.training_inputs.add_rows(&inputs);
         self.training_outputs.add_rows(&outputs);
@@ -207,8 +230,18 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                            self.noise)
         {
             Some(covmat_cholesky) => self.covmat_cholesky = covmat_cholesky,
-            None => self.retrain().unwrap_or_else(|error| panic!("{error}"))
+            None =>
+            {
+                if let Err(error) = self.retrain()
+                {
+                    self.training_inputs.truncate(nb_old_inputs);
+                    self.training_outputs.truncate(nb_old_inputs);
+                    return Err(error);
+                }
+            }
         }
+        self.update_weights();
+        Ok(())
     }
 
     /// Computes the log likelihood of the current model given the training data.
@@ -259,13 +292,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         let cov_train_inputs =
             make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
-        let weights = self.covmat_cholesky.solve(&self.training_outputs.as_vector());
 
-        // cov_train_inputs.transpose() * weights + prior
-        let mut prior = self.prior.prior(&inputs);
-        prior.gemv_tr(1f64, &cov_train_inputs, &weights, 1f64);
-
-        T::from_dvector(&prior)
+        T::from_dvector(&self.mean_from_covariance(&inputs, &cov_train_inputs))
     }
 
     /// Predicts the variance of the gaussian process for each row of the input.
@@ -298,11 +326,11 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         DVector::from_iterator(inputs.nrows(), variances)
     }
 
-    /// Computes the mean `prior + transpose(kl) * l^-1 * output`.
-    fn mean_from_kl(&self, inputs: &DMatrix<f64>, kl: &DMatrix<f64>) -> DVector<f64>
+    /// Computes the mean `prior + cov(input,train) * weights`.
+    fn mean_from_covariance(&self, inputs: &DMatrix<f64>, cov_train_inputs: &DMatrix<f64>) -> DVector<f64>
     {
         let mut mean = self.prior.prior(inputs);
-        mean.gemv_tr(1f64, kl, &self.solve_l(&self.training_outputs.as_vector()), 1f64);
+        mean.gemv_tr(1f64, cov_train_inputs, &self.weights, 1f64);
         mean
     }
 
@@ -328,7 +356,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
         let kl = self.solve_l(&cov_train_inputs);
 
-        let mean = T::from_dvector(&self.mean_from_kl(&inputs, &kl));
+        let mean = T::from_dvector(&self.mean_from_covariance(&inputs, &cov_train_inputs));
         let variance = T::from_dvector(&self.variances_from_kl(&inputs, &kl));
         (mean, variance)
     }
@@ -387,7 +415,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let variances = cov.diagonal();
         cov.gemm_tr(-1f64, &kl, &kl, 1f64);
 
-        let mean = self.mean_from_kl(&inputs, &kl);
+        let mean = self.mean_from_covariance(&inputs, &cov_train_inputs);
         MultivariateNormal::with_variances(mean, cov, &variances)
     }
 
@@ -440,11 +468,22 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         }
 
         // Fit kernel and retrains model from scratch.
-        if fit_kernel
+        let result = if fit_kernel
         {
-            self.optimize_parameters(max_iter, convergence_fraction, max_time)?;
+            self.optimize_parameters(max_iter, convergence_fraction, max_time)
         }
-        Ok(())
+        else
+        {
+            Ok(())
+        };
+        self.update_weights();
+        result
+    }
+
+    /// Recomputes the weights, to be called when the outputs or the Cholesky decomposition change.
+    fn update_weights(&mut self)
+    {
+        self.weights = self.covmat_cholesky.solve(&self.training_outputs.as_vector());
     }
 
     /// Recomputes the Cholesky decomposition from the current parameters.

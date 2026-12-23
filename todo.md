@@ -7,7 +7,6 @@ List of features and modifications considered for inclusion (from most likely to
 
 - Reduce memory usage (the fit, in particular, stores several `n²` elements matrices)
 - Store the original output vector (this might simplify some formula)
-- Store `cov^-1*output vector` (this would make the prediction of the mean of a single point much faster once the model is trained)
 - Simplify the kernel trait
 
 - Add [benchmarks](http://www.resibots.eu/limbo/release-2.0/reg_benchmarks.html) to confirm correctness and validate performance

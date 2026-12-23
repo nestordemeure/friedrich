@@ -69,3 +69,26 @@ fn loads_postcard_from_version_0_6()
     check(postcard::from_bytes(include_bytes!("data/rational_quadratic_0_6.postcard")).unwrap(),
           RationalQuadratic::new(1.4, 0.7, 1.0));
 }
+
+#[test]
+fn corrupted_files_are_rejected()
+{
+    let json = serde_json::to_value(make_model(Gaussian::default())).unwrap();
+    let is_valid = |json| serde_json::from_value::<Model<Gaussian>>(json).is_ok();
+    assert!(is_valid(json.clone()));
+
+    // More rows than what is stored.
+    let mut corrupted = json.clone();
+    corrupted["training_inputs"]["nrows"] = 99.into();
+    assert!(!is_valid(corrupted));
+
+    // One output is missing.
+    let mut corrupted = json.clone();
+    corrupted["training_outputs"]["nrows"] = 4.into();
+    assert!(!is_valid(corrupted));
+
+    // The covariance matrix is not valid.
+    let mut corrupted = json;
+    corrupted["covmat_cholesky"]["chol"][0][0] = 0.0.into();
+    assert!(!is_valid(corrupted));
+}

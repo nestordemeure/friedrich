@@ -55,6 +55,19 @@ impl EMatrix
     {
         self.data.index((..self.nrows, ..))
     }
+
+    /// Removes the last rows to only keep the `nrows` first ones.
+    pub fn truncate(&mut self, nrows: usize)
+    {
+        self.nrows = self.nrows.min(nrows);
+    }
+
+    /// Returns false if there are more rows than what is stored, which can happen in a corrupted file.
+    #[cfg(feature = "friedrich_serde")]
+    pub fn is_valid(&self) -> bool
+    {
+        self.nrows <= self.data.nrows()
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -104,6 +117,19 @@ impl EVector
     pub fn as_vector(&self) -> VectorSlice<'_>
     {
         self.data.index((..self.nrows, ..))
+    }
+
+    /// Removes the last rows to only keep the `nrows` first ones.
+    pub fn truncate(&mut self, nrows: usize)
+    {
+        self.nrows = self.nrows.min(nrows);
+    }
+
+    /// Returns false if there are more rows than what is stored, which can happen in a corrupted file.
+    #[cfg(feature = "friedrich_serde")]
+    pub fn is_valid(&self) -> bool
+    {
+        self.nrows <= self.data.nrows()
     }
 
     /// Assigns new content to the vector.

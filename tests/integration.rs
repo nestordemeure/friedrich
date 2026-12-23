@@ -538,3 +538,57 @@ fn a_fit_never_reduces_the_likelihood()
         assert!(gp.likelihood() >= before, "{max_iter} steps: from {before} to {}", gp.likelihood());
     }
 }
+
+#[test]
+fn model_is_unchanged_after_failed_addition()
+{
+    let kernel = friedrich::kernel::Polynomial::new(1.0, 1.0, 2.0);
+    let mut gp = GaussianProcess::builder(vec![vec![1.0], vec![2.0]], vec![1.0, 0.0]).set_kernel(kernel)
+                                                                                     .set_noise(0.1)
+                                                                                     .train();
+    let point = vec![1.5];
+    let expected: (f64, f64) = gp.predict_mean_variance(&point);
+
+    // The covariance is not finite.
+    assert!(gp.try_add_samples(&vec![1e200], &1.0).is_err());
+    assert_eq!(gp.predict_mean_variance(&point), expected);
+
+    // The model can still grow.
+    assert!(gp.try_add_samples(&vec![1.5], &3.0).is_ok());
+    assert!((gp.predict(&point) - 3.0).abs() < (expected.0 - 3.0).abs());
+}
+
+#[test]
+fn predictions_follow_every_update()
+{
+    // Compares with a model that is trained from scratch.
+    let check =
+        |gp: &GaussianProcess<Gaussian, friedrich::prior::ConstantPrior>, inputs: &[f64], outputs: &[f64]| {
+            let inputs: Vec<Vec<f64>> = inputs.iter().map(|&x| vec![x]).collect();
+            let expected = GaussianProcess::builder(inputs, outputs.to_vec()).set_kernel(gp.kernel)
+                                                                             .set_noise(gp.noise)
+                                                                             .set_prior(gp.prior.clone())
+                                                                             .train();
+            let points = vec![vec![0.3], vec![2.2], vec![9.0]];
+            let (means, expected_means) = (gp.predict(&points), expected.predict(&points));
+            for (mean, expected) in means.iter().zip(&expected_means)
+            {
+                assert!((mean - expected).abs() < 1e-9, "got {means:?}, expected {expected_means:?}");
+            }
+        };
+    let (mut inputs, mut outputs) = (vec![0.0, 1.0, 2.0], vec![3.0, 4.0, 2.0]);
+    let mut gp =
+        GaussianProcess::builder(vec![vec![0.0], vec![1.0], vec![2.0]], outputs.clone()).set_noise(0.1)
+                                                                                        .train();
+    check(&gp, &inputs, &outputs);
+    for (fit_prior, fit_kernel) in [(true, false), (false, true), (true, true)]
+    {
+        let (x, y) = (inputs.len() as f64, 1.0);
+        gp.add_samples(&vec![x], &y);
+        inputs.push(x);
+        outputs.push(y);
+        check(&gp, &inputs, &outputs);
+        gp.fit_parameters(fit_prior, fit_kernel, 10, 0.05, chrono::Duration::seconds(60));
+        check(&gp, &inputs, &outputs);
+    }
+}
