@@ -109,7 +109,7 @@ fn fit<K: Kernel>(kernel: K) -> Vec<f64>
     let outputs: Vec<f64> =
         inputs.iter().enumerate().map(|(i, x)| x[0].sin() + 0.1 * (i * 7 % 5) as f64).collect();
     let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(0.2).train();
-    gp.fit_parameters(false, true, 20, 0.0, chrono::Duration::seconds(60));
+    gp.fit_parameters(false, true, 5, 0.0, chrono::Duration::seconds(60));
     let mut parameters = gp.kernel().get_parameters();
     parameters.push(gp.noise());
     parameters

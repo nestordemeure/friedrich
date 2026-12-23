@@ -25,10 +25,10 @@ fn main()
         let fit_prior = true;
         let fit_kernel = true;
         let max_iter = 100;
-        let convergence_fraction = 0.05;
+        let tolerance = 0.01;
         let max_time = Duration::seconds(3600);
         gp.add_samples(&additional_inputs, &additional_outputs);
-        gp.fit_parameters(fit_prior, fit_kernel, max_iter, convergence_fraction, max_time);
+        gp.fit_parameters(fit_prior, fit_kernel, max_iter, tolerance, max_time);
         println!("model is now updated.");
 
         // Makes several predictions.

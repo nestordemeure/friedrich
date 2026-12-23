@@ -282,15 +282,14 @@ impl Kernel for TestKernel
 }
 
 #[test]
-fn model_stays_usable_after_failed_fit()
+fn fit_avoids_the_parameters_that_cannot_be_trained()
 {
     // The best length scale is above the limit of the kernel.
     let (inputs, outputs) = noisy_sine();
     let kernel = TestKernel { gaussian: Gaussian::new(0.5, 1.0), max_ls: 1.0 };
     let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(0.1).train();
 
-    let result = gp.try_fit_parameters(false, true, 1000, 0.0, chrono::Duration::seconds(60));
-    assert!(result.is_err());
+    gp.fit_parameters(false, true, 1000, 0.0, chrono::Duration::seconds(60));
 
     assert!(gp.kernel().gaussian.ls > 0.5 && gp.kernel().gaussian.ls <= 1.0,
             "got {}",
@@ -528,7 +527,7 @@ fn a_fit_never_reduces_the_likelihood()
     // The likelihood changes quickly with the period, large steps go past the best one.
     let inputs: Vec<Vec<f64>> = (0..45).map(|i| vec![(i * 17 % 45) as f64 * 0.1]).collect();
     let outputs: Vec<f64> = inputs.iter().map(|x| (std::f64::consts::PI * x[0]).sin()).collect();
-    for (max_iter, convergence_fraction) in [(3, 0.05), (30, 0.0), (300, 0.0)]
+    for (max_iter, tolerance) in [(3, 0.05), (30, 0.0), (300, 0.0)]
     {
         let mut gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(Periodic::new(1.0,
                                                                                                         2.0,
@@ -536,7 +535,7 @@ fn a_fit_never_reduces_the_likelihood()
                                                                               .set_noise(0.1)
                                                                               .train();
         let before = gp.likelihood();
-        gp.fit_parameters(false, true, max_iter, convergence_fraction, chrono::Duration::seconds(60));
+        gp.fit_parameters(false, true, max_iter, tolerance, chrono::Duration::seconds(60));
         assert!(gp.likelihood() >= before, "{max_iter} steps: from {before} to {}", gp.likelihood());
     }
 }
@@ -842,5 +841,60 @@ fn exponential_fit_does_not_depend_on_the_scale_of_the_inputs()
     for scale in [1e-8, 1e8]
     {
         assert!((likelihood(scale) - expected).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn period_can_be_fitted_from_an_imprecise_value()
+{
+    use friedrich::kernel::Periodic;
+    let inputs: Vec<_> = (0..100).map(|i| vec![-3. + 0.06 * i as f64]).collect();
+    let outputs: Vec<_> =
+        inputs.iter()
+              .enumerate()
+              .map(|(i, x)| (4. * std::f64::consts::PI * x[0]).sin() + if i % 2 == 0 { 0.1 } else { -0.1 })
+              .collect();
+    for period in [0.48, 0.51, 0.525]
+    {
+        let gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(Periodic::new(1.,
+                                                                                                    period,
+                                                                                                    1.))
+                                                                          .fit_kernel()
+                                                                          .train();
+        assert!((gp.kernel().period - 0.5).abs() < 1e-3, "from {period} to {}", gp.kernel().period);
+    }
+}
+
+#[test]
+fn parameters_that_start_at_zero_are_fitted()
+{
+    let inputs: Vec<_> = (0..20).map(|i| vec![i as f64 * 0.1 - 1.]).collect();
+    let outputs: Vec<_> = inputs.iter().map(|x| x[0] + 1.).collect();
+    let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(friedrich::kernel::Linear::new(0.))
+                                                          .set_noise(0.1)
+                                                          .train();
+    gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+    assert!(gp.kernel().c > 0.1, "c: {}", gp.kernel().c);
+}
+
+#[test]
+fn fit_of_an_invalid_kernel_keeps_reasonable_predictions()
+{
+    use friedrich::kernel::HyperTan;
+    // The covariance of this kernel has negative eigenvalues, the noise can hide them.
+    let inputs: Vec<_> = (0..40).map(|i| vec![-1. + 0.05 * i as f64]).collect();
+    let outputs: Vec<_> =
+        inputs.iter().enumerate().map(|(i, x)| 2. * x[0] + if i % 2 == 0 { 0.1 } else { -0.1 }).collect();
+    for (alpha, c, noise) in [(1., 0., 1.), (0.1, 0.5, 1.), (0.1, 0., 0.3)]
+    {
+        let gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(HyperTan::new(alpha,
+                                                                                                    c))
+                                                                          .set_noise(noise)
+                                                                          .fit_kernel()
+                                                                          .train();
+        for (x, prediction) in inputs.iter().zip(gp.predict(&inputs))
+        {
+            assert!((prediction - 2. * x[0]).abs() < 1., "at {x:?}: {prediction}");
+        }
     }
 }

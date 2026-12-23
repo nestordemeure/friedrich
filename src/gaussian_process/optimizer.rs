@@ -1,12 +1,12 @@
 //! Parameter optimization.
 //!
-//! The fit of the parameters is done by gradient descent (using the ADAM algorithm) on the gradient of the marginal log-likelihood
-//! (which let us use all the data without bothering with cross-validation).
+//! The fit maximizes the marginal log-likelihood of the parameters (which lets us use all the data without bothering with cross-validation).
 //!
-//! If the kernel can be rescaled, we use ideas from [Fast methods for training Gaussian processes on large datasets](https://arxiv.org/pdf/1604.01250.pdf)
-//! to rescale the kernel at each step with the optimal magnitude which has the effect of fitting the noise without computing its gradient.
+//! We use a second order method: the curvature of the likelihood gives the size and the direction of each step.
+//! The exact curvature requires the second derivatives of the kernel.
+//! Instead, we use the *average information* which only requires its gradient, see [Average Information REML](https://doi.org/10.2307/2533274).
 //!
-//! Otherwise we fit the noise in log-scale as its magnitude matters more than its precise value.
+//! The parameters are fitted in log-scale as their magnitude matters more than their precise value.
 
 use chrono::{Duration, Utc};
 use nalgebra::{DMatrix, DVector};
@@ -15,167 +15,222 @@ use super::GaussianProcess;
 use crate::algebra::CholeskyError;
 use crate::parameters::{kernel::Kernel, prior::Prior};
 
+/// Applies a step to a parameter.
+/// It is in log-scale, which preserves the sign of the parameter, unless the parameter is zero.
+fn apply_step(parameter: f64, step: f64) -> f64
+{
+    if parameter == 0. { step } else { parameter * step.exp() }
+}
+
+/// Computes the step that maximizes a quadratic approximation of the likelihood, reduced by a damping.
+/// Returns an error if a value is not finite.
+fn damped_step(gradient: &DVector<f64>,
+               curvature: &DMatrix<f64>,
+               damping: f64)
+               -> Result<DVector<f64>, CholeskyError>
+{
+    let damped_curvature =
+        curvature + DMatrix::from_diagonal_element(gradient.len(), gradient.len(), damping);
+    let step = damped_curvature.cholesky().ok_or(CholeskyError)?.solve(gradient);
+    if step.iter().all(|s| s.is_finite()) { Ok(step) } else { Err(CholeskyError) }
+}
+
 impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType>
 {
-    /// Computes the gradient of the marginal likelihood for each kernel parameter.
+    /// Computes the gradient of the marginal log-likelihood and its curvature, for a step on each parameter.
     ///
-    /// `scale` is the optimal scale of the covariance matrix, 1 if it is not rescaled.
-    fn gradient_marginal_likelihood(&self,
-                                    cov_inv: &DMatrix<f64>,
-                                    alpha: &DVector<f64>,
-                                    scale: f64)
-                                    -> Vec<f64>
+    /// The last parameter is the noise.
+    fn likelihood_derivatives(&self, parameters: &[f64]) -> (DVector<f64>, DMatrix<f64>)
     {
-        // formula: 1/2 ( transpose(alpha) * dp * alpha / scale - trace(K^-1 * dp) )
+        // formulas:
+        // gradient(i) = 1/2 ( transpose(alpha) * dp_i * alpha - trace(K^-1 * dp_i) )
+        // curvature(i,j) = 1/2 transpose(dp_i * alpha) * K^-1 * (dp_j * alpha)
         // K = cov(train,train)
         // alpha = K^-1 * output
-        // dp = gradient(K, parameter)
-        //
-        // This is the sum of the coefficients of 1/2 ( alpha * transpose(alpha) / scale - K^-1 ) * dp
-        let mut results = vec![0.; self.kernel.nb_parameters()];
+        // dp_i = gradient(K, step on parameter i)
+        let cov_inv = self.covmat_cholesky.inverse();
+        let alpha = self.covmat_cholesky.solve(&self.training_outputs.as_vector());
+        // Derivative of a parameter for a step in log-scale.
+        let scales: Vec<_> = parameters.iter().map(|&p| if p == 0. { 1. } else { p }).collect();
+
+        // We only store dp_i * alpha and trace(K^-1 * dp_i), as the dp_i matrices would use a lot of memory.
+        let mut products = DMatrix::<f64>::zeros(alpha.nrows(), parameters.len());
+        let mut traces = DVector::<f64>::zeros(parameters.len());
         let inputs = self.training_inputs.as_matrix();
         for (col, x) in inputs.row_iter().enumerate()
         {
             for (row, y) in inputs.row_iter().enumerate().skip(col)
             {
-                let mut weight = alpha[row] * alpha[col] / scale - cov_inv[(row, col)];
-                if row == col
+                for (p, gradient) in self.kernel.gradient(&x, &y).into_iter().enumerate()
                 {
-                    // The other coefficients are present two times, as the matrix is symmetric.
-                    weight /= 2.;
-                }
-                for (result, gradient) in results.iter_mut().zip(self.kernel.gradient(&x, &y))
-                {
-                    *result += weight * gradient;
+                    let gradient = gradient * scales[p];
+                    products[(row, p)] += gradient * alpha[col];
+                    traces[p] += gradient * cov_inv[(row, col)];
+                    if row != col
+                    {
+                        // This coefficient is present two times, as the matrix is symmetric.
+                        products[(col, p)] += gradient * alpha[row];
+                        traces[p] += gradient * cov_inv[(row, col)];
+                    }
                 }
             }
         }
-        results
+
+        // gradient(K, log(noise)) = 2*noise²*Id
+        let noise_index = self.kernel.nb_parameters();
+        let noise_gradient = 2. * self.noise * self.noise;
+        products.set_column(noise_index, &(&alpha * noise_gradient));
+        traces[noise_index] = cov_inv.trace() * noise_gradient;
+
+        let mut gradient = (products.tr_mul(&alpha) - traces) / 2.;
+        for (p, &parameter) in parameters.iter().enumerate()
+        {
+            // Zero is the lower bound of most parameters, thus it can only increase.
+            if parameter == 0. && gradient[p] < 0.
+            {
+                gradient[p] = 0.;
+                products.column_mut(p).fill(0.);
+            }
+        }
+        let curvature = products.tr_mul(&self.covmat_cholesky.solve(&products)) / 2.;
+        (gradient, curvature)
     }
 
-    /// Fit parameters using a gradient descent algorithm.
+    /// Returns the parameters of the kernel followed by the noise.
+    fn get_all_parameters(&self) -> Vec<f64>
+    {
+        let mut parameters = self.kernel.get_parameters();
+        parameters.push(self.noise);
+        parameters
+    }
+
+    /// Returns false if the outputs show that the kernel is not a valid covariance for the current parameters.
+    /// The likelihood can then be high while the predictions are wrong.
+    fn is_covariance_valid(&self) -> bool
+    {
+        // The eigenvalues of a valid covariance matrix are at least equal to the variance of the noise,
+        // thus noise² * norm(K^-1 * output)² <= transpose(output) * K^-1 * output
+        let minimum_noise = self.sample_noises.as_ref().map_or(0., |noises| noises.min());
+        let noise_variance = self.noise.powi(2) + minimum_noise.powi(2);
+        let outputs = self.training_outputs.as_vector();
+        let alpha = self.covmat_cholesky.solve(&outputs);
+        noise_variance * alpha.norm_squared() <= 1.000001 * outputs.dot(&alpha)
+    }
+
+    /// Switches to new parameters, the last one is the noise, if they improve the likelihood.
+    /// Returns the new likelihood or `None`, the model is then unchanged.
+    fn try_improve(&mut self, new_parameters: &[f64], likelihood: f64) -> Option<f64>
+    {
+        let previous_parameters = self.get_all_parameters();
+        let previous_cholesky = self.covmat_cholesky.clone();
+        let noise_index = self.kernel.nb_parameters();
+
+        self.kernel.set_parameters(&new_parameters[..noise_index]);
+        self.noise = new_parameters[noise_index];
+        let is_usable = self.retrain().is_ok() && self.is_covariance_valid();
+        let new_likelihood = is_usable.then(|| self.likelihood()).filter(|&l| l > likelihood);
+        if new_likelihood.is_none()
+        {
+            self.kernel.set_parameters(&previous_parameters[..noise_index]);
+            self.noise = previous_parameters[noise_index];
+            self.covmat_cholesky = previous_cholesky;
+        }
+        new_likelihood
+    }
+
+    /// Multiplies the covariance matrix by the scale that has the best likelihood, if the kernel can be rescaled.
+    /// Returns the new likelihood.
     ///
-    /// Runs for a maximum of `max_iter` iterations (100 is a good default value).
-    /// Stops prematurely if no parameter changes by more than `convergence_fraction` times its value in one iteration (0.05 is a good default value).
-    /// Stops prematurely if the runtime exceeds `max_time`.
+    /// See [Fast methods for training Gaussian processes on large datasets](https://arxiv.org/pdf/1604.01250.pdf).
+    fn rescale_covariance(&mut self, likelihood: f64) -> f64
+    {
+        // A known noise must not be rescaled.
+        if !self.kernel.is_scalable() || self.sample_noises.is_some()
+        {
+            return likelihood;
+        }
+        // formula: transpose(output) * K^-1 * output / n
+        let outputs = self.training_outputs.as_vector();
+        let scale = self.solve_l(&outputs).norm_squared() / (outputs.nrows() as f64);
+        if !scale.is_normal()
+        {
+            return likelihood;
+        }
+
+        let previous_parameters = self.kernel.get_parameters();
+        self.kernel.rescale(scale);
+        let mut new_parameters = self.get_all_parameters();
+        self.kernel.set_parameters(&previous_parameters);
+        // The scale applies to the variance, the noise is a standard deviation.
+        *new_parameters.last_mut().expect("The noise is a parameter.") *= scale.sqrt();
+        self.try_improve(&new_parameters, likelihood).unwrap_or(likelihood)
+    }
+
+    /// Fits the parameters of the kernel and the noise.
     ///
-    /// If the kernel is scalable, the kernel and the noise are rescaled at each step using the optimal magnitude.
-    /// Otherwise, the `noise` parameter is fitted in log-scale as its magnitude matters more than its precise value.
+    /// Runs for a maximum of `max_iter` iterations, each one tests new parameters.
+    /// Stops prematurely if a step is expected to improve the log-likelihood by less than `tolerance`, or if the runtime exceeds `max_time`.
     ///
-    /// The model ends with the parameters that had the best likelihood, even after an error.
+    /// A noise of zero is not modified.
+    ///
+    /// The likelihood never decreases.
     pub(super) fn optimize_parameters(&mut self,
                                       max_iter: usize,
-                                      convergence_fraction: f64,
+                                      tolerance: f64,
                                       max_time: Duration)
                                       -> Result<(), CholeskyError>
     {
-        // use the ADAM gradient descent algorithm
-        // see [optimizing-gradient-descent](https://ruder.io/optimizing-gradient-descent/)
-        // for a good point on current gradient descent algorithms
-
-        // Constant parameters.
-        let beta1 = 0.9;
-        let beta2 = 0.999;
-        let epsilon = 1e-8;
-        let learning_rate = 0.1;
-
-        // A known noise must not be rescaled.
-        let is_scalable = self.kernel.is_scalable() && self.sample_noises.is_none();
-        let noise_index = self.kernel.nb_parameters();
-        let mut parameters: Vec<_> = self.kernel
-                                         .get_parameters()
-                                         .iter()
-                                         .map(|&p| if p == 0. { epsilon } else { p }) // Insures no parameter is 0 (which would block the algorithm).
-                                         .collect();
-        if !is_scalable
+        // There is nothing to learn if the prior fits the data perfectly, up to rounding errors.
+        let prior_size = self.prior.prior(&self.training_inputs.as_matrix()).amax();
+        if max_iter == 0 || self.training_outputs.as_vector().amax() <= 1e-14 * prior_size
         {
-            parameters.push(self.noise.ln()); // Adds noise in log-space.
+            return Ok(());
         }
-        let mut mean_grad = vec![0.; parameters.len()];
-        let mut var_grad = vec![0.; parameters.len()];
-
-        // The descent is not monotonic, thus we keep the best model.
-        let mut best_likelihood = self.likelihood();
-        let mut best_parameters = self.kernel.get_parameters();
-        let mut best_noise = self.noise;
-        let mut best_cholesky = self.covmat_cholesky.clone();
-        let mut result = Ok(());
-
         let time_start = Utc::now();
-        for i in 1..=max_iter
-        {
-            let cov_inv = self.covmat_cholesky.inverse();
-            let training_outputs = self.training_outputs.as_vector();
-            let alpha = &cov_inv * training_outputs;
 
-            // Optimal scale for the kernel and noise : transpose(output) * K^-1 * output / n
-            // See [Fast methods for training Gaussian processes on large datasets](https://arxiv.org/pdf/1604.01250.pdf)
-            let scale = if is_scalable { training_outputs.dot(&alpha) / (alpha.nrows() as f64) } else { 1. };
-            if scale <= 0.
+        let mut likelihood = self.rescale_covariance(self.likelihood());
+        let mut parameters = self.get_all_parameters();
+        let (mut gradient, mut curvature) = self.likelihood_derivatives(&parameters);
+
+        // Maximum change of a parameter, reduced after a failure and increased after a success.
+        let mut max_step = 0.1;
+
+        for _ in 0..max_iter
+        {
+            // The damping insures that the matrix can be inverted and that the step is finite.
+            let mut damping = 1e-8 * (curvature.diagonal().max() + gradient.amax()) + f64::MIN_POSITIVE;
+            let mut step = damped_step(&gradient, &curvature, damping)?;
+            if gradient.dot(&step) / 2. < tolerance || Utc::now().signed_duration_since(time_start) > max_time
             {
-                // The prior fits the data perfectly.
+                break;
+            }
+            // More damping reduces the step, starting with the directions in which the likelihood is almost linear.
+            while step.amax() > max_step
+            {
+                damping *= 2.;
+                step = damped_step(&gradient, &curvature, damping)?;
+            }
+            if step.amax() < 1e-9
+            {
+                // Only the rounding errors change.
                 break;
             }
 
-            let mut gradients = self.gradient_marginal_likelihood(&cov_inv, &alpha, scale);
-            if !is_scalable
+            // Tests the new parameters.
+            let new_parameters: Vec<_> =
+                parameters.iter().zip(step.iter()).map(|(&p, &step)| apply_step(p, step)).collect();
+            if let Some(new_likelihood) = self.try_improve(&new_parameters, likelihood)
             {
-                // gradient(K, log(noise)) = 2*noise²*Id
-                gradients.push(self.noise * self.noise * (alpha.norm_squared() - cov_inv.trace()));
-            }
-
-            let mut had_significant_progress = false;
-            for p in 0..parameters.len()
-            {
-                mean_grad[p] = beta1 * mean_grad[p] + (1. - beta1) * gradients[p];
-                var_grad[p] = beta2 * var_grad[p] + (1. - beta2) * gradients[p].powi(2);
-                let bias_corrected_mean = mean_grad[p] / (1. - beta1.powi(i as i32));
-                let bias_corrected_variance = var_grad[p] / (1. - beta2.powi(i as i32));
-                let delta = learning_rate * bias_corrected_mean / (bias_corrected_variance.sqrt() + epsilon);
-                had_significant_progress |= delta.abs() > convergence_fraction;
-                // Steps are relative to the magnitude of the parameter.
-                // The noise is in log-space, where a constant step is already relative.
-                let magnitude = if p == noise_index { 1. } else { parameters[p].abs() };
-                parameters[p] += delta * magnitude;
-            }
-
-            // Sets parameters.
-            self.kernel.set_parameters(&parameters[..noise_index]);
-            if is_scalable
-            {
-                self.kernel.rescale(scale);
-                self.noise *= scale.sqrt(); // The scale applies to the variance, the noise is a standard deviation.
-                parameters = self.kernel.get_parameters(); // Get parameters back as they have been rescaled.
+                likelihood = new_likelihood;
+                parameters = new_parameters;
+                (gradient, curvature) = self.likelihood_derivatives(&parameters);
+                max_step = (max_step * 3.).min(1.);
             }
             else
             {
-                self.noise = parameters[noise_index].exp(); // Gets out of log-space.
+                max_step = step.amax() / 3.;
             }
-
-            // Fits model.
-            result = self.retrain();
-            if result.is_err()
-            {
-                break;
-            }
-            let likelihood = self.likelihood();
-            if likelihood > best_likelihood
-            {
-                best_likelihood = likelihood;
-                best_parameters = self.kernel.get_parameters();
-                best_noise = self.noise;
-                best_cholesky.clone_from(&self.covmat_cholesky);
-            }
-
-            if (!had_significant_progress) || (Utc::now().signed_duration_since(time_start) > max_time)
-            {
-                break;
-            };
         }
-
-        self.kernel.set_parameters(&best_parameters);
-        self.noise = best_noise;
-        self.covmat_cholesky = best_cholesky;
-        result
+        Ok(())
     }
 }

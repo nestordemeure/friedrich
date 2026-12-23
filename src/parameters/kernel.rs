@@ -44,7 +44,7 @@
 //!
 //! This implementation is inspired by [rusty-machine's](https://github.com/AtheMathmo/rusty-machine/blob/master/src/learning/toolkit/kernel.rs).
 
-use crate::algebra::{SMatrix, SRowVector, SVector};
+use crate::algebra::{output_variance, SMatrix, SRowVector, SVector};
 use nalgebra::{storage::Storage, Dyn, MatrixView, U1};
 use std::ops::{Add, Mul};
 
@@ -71,7 +71,7 @@ pub trait Kernel: Default
 
     /// Multiplies the amplitude of the kernel by the `scale` parameter such that a kernel `a*K(x,y)` becomes `scale*a*K(x,y)`.
     ///
-    /// When possible, do implement this function as it unlocks a faster parameter fitting algorithm.
+    /// When possible, do implement this function as it lets the fit start with the best amplitude.
     ///
     /// *WARNING:* the code will panic if you set `is_scalable` to `true` without providing an implementation of this function.
     fn rescale(&mut self, _scale: f64)
@@ -89,7 +89,7 @@ pub trait Kernel: Default
 
     /// Takes two equal length slices (row vector) and returns a scalar.
     ///
-    /// NOTE: Due to the optimization algorithm, this function might get illegal parameters (such as negative parameters),
+    /// NOTE: The fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
     /// it is the duty of the function implementer to deal with them properly (such as using an absolute value).
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                     x1: &SRowVector<S1>,
@@ -98,7 +98,7 @@ pub trait Kernel: Default
 
     /// Takes two equal length slices (row vector) and returns a vector containing the derivative for each parameter, in the same order as `get_parameters`.
     ///
-    /// NOTE: Due to the optimization algorithm, this function might get illegal parameters (such as negative parameters),
+    /// NOTE: The fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
     /// it is the duty of the function implementer to deal with them properly (such as using the absolute value of the parameter and multiplying its gradient by its original sign).
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                       x1: &SRowVector<S1>,
@@ -112,7 +112,7 @@ pub trait Kernel: Default
     fn set_parameters(&mut self, parameters: &[f64]);
 
     /// Optional, sets the kernel parameters from the training data using fast heuristics.
-    /// This is used as a starting point for gradient descent.
+    /// This is used as a starting point for the fit.
     fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
                                                                             _training_inputs: &SMatrix<SM>,
                                                                             _training_outputs: &SVector<SV>)
@@ -152,7 +152,7 @@ fn fit_bandwidth_mean<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -
 /// Returns `None` if all the outputs are identical.
 fn fit_amplitude_var<S: Storage<f64, Dyn, U1>>(training_outputs: &SVector<S>) -> Option<f64>
 {
-    Some(training_outputs.variance()).filter(|&v| v > 0.)
+    Some(output_variance(training_outputs)).filter(|&v| v > 0.)
 }
 
 /// Limits a squared distance, as an infinity would give a NaN once multiplied by a similarity of zero.
@@ -395,7 +395,7 @@ impl<T, U> Kernel for KernelProd<T, U>
                                                                             training_outputs: &SVector<SV>)
     {
         // Only one of the kernels should take the amplitude of the outputs.
-        let standard_deviation = training_outputs.variance().sqrt();
+        let standard_deviation = output_variance(training_outputs).sqrt();
         let normalized_outputs = if standard_deviation > 0.
         {
             training_outputs / standard_deviation
@@ -1213,6 +1213,7 @@ impl Kernel for Matern2
 /// k(x,y) = tanh(αx^Ty + c)
 ///
 /// *WARNING:* this is not a valid covariance function for all parameters and data, training can thus fail.
+/// Start with a small `alpha` and a large noise if you fit it.
 ///
 /// It comes from support vector machines, where it is also called the sigmoid kernel.
 /// Use it to reproduce such a model, or if you know that it is valid for your data.
@@ -1595,10 +1596,8 @@ impl Kernel for Constant
 /// Use it for functions that repeat themselves.
 /// Multiply it by a [`Gaussian`] if the pattern changes slowly.
 ///
-/// The fit only improves the period locally, start from a value that is close to the expected one.
-/// The more repetitions the data contains, the closer it must be: with twelve repetitions, an error of 1% can already make the fit fail.
-/// Try several starting values and keep the model with the best [likelihood](crate::gaussian_process::GaussianProcess::likelihood) if you do not know the period.
-/// Predictions far from the training data need a precise period, use a smaller `convergence_fraction` in this case.
+/// The fit only improves the period locally, start from a value that is within a few percents of the expected one.
+/// If you do not know the period, try several starting values and keep the model with the best [likelihood](crate::gaussian_process::GaussianProcess::likelihood).
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Periodic
@@ -1990,7 +1989,9 @@ impl Kernel for NeuralNetwork
         let product = 2. * (bias + weight * x1.dot(x2));
         let d1 = 1. + 2. * (bias + weight * x1.norm_squared());
         let d2 = 1. + 2. * (bias + weight * x2.norm_squared());
-        self.ampl.abs() * std::f64::consts::FRAC_2_PI * (product / (d1 * d2).sqrt()).asin()
+        // Rounding errors can give a sine that is slightly above one.
+        let sine = (product / (d1 * d2).sqrt()).clamp(-1., 1.);
+        self.ampl.abs() * std::f64::consts::FRAC_2_PI * sine.asin()
     }
 
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -2004,9 +2005,10 @@ impl Kernel for NeuralNetwork
         let d1 = 1. + 2. * (bias + weight * x11);
         let d2 = 1. + 2. * (bias + weight * x22);
         let norm = (d1 * d2).sqrt();
-        let sine = product / norm;
+        let sine = (product / norm).clamp(-1., 1.);
         // d(asin(sine)) = d(sine) / sqrt(1 - sine²)
-        let factor = self.ampl.abs() * std::f64::consts::FRAC_2_PI / (norm * (1. - sine * sine).sqrt());
+        let cosine = (1. - sine * sine).max(f64::EPSILON).sqrt();
+        let factor = self.ampl.abs() * std::f64::consts::FRAC_2_PI / (norm * cosine);
         let grad_bias = self.bias.signum() * factor * (2. - product * (1. / d1 + 1. / d2));
         let grad_weight = self.weight.signum() * factor * (2. * x12 - product * (x11 / d1 + x22 / d2));
         let grad_ampl = self.ampl.signum() * std::f64::consts::FRAC_2_PI * sine.asin();
@@ -2208,7 +2210,7 @@ mod tests
         assert_eq!(Polynomial::new(1.0, 0.0, 1.0).gradient(&zero, &zero), vec![0.0, 1.0]);
     }
 
-    // The optimizer can make the length scale and the amplitude negative.
+    // The users can set a negative length scale or amplitude.
     #[test]
     fn squared_exp_gradient()
     {
@@ -2337,6 +2339,16 @@ mod tests
         check_large_distances("Matern2Ard", Matern2Ard::new(vec![1.3, 0.4], 0.7));
     }
 
+    #[test]
+    fn neural_network_supports_large_weights()
+    {
+        let kernel = NeuralNetwork::new(0.15501991773399001, 823701562465083.0, 0.7);
+        let x1 = RowDVector::from_vec(vec![3.56051165117107]);
+        let x2 = RowDVector::from_vec(vec![3.560511654731582]);
+        assert!((kernel.kernel(&x1, &x2) - 0.7).abs() < 1e-6);
+        assert!(kernel.gradient(&x1, &x2).iter().all(|g| g.is_finite()));
+    }
+
     /// A covariance matrix cannot have a negative eigenvalue.
     fn check_covariance<K: Kernel>(name: &str, kernel: K)
     {
@@ -2353,7 +2365,7 @@ mod tests
     #[test]
     fn kernels_are_valid_covariances()
     {
-        // The optimizer and the users can set negative parameters.
+        // The users can set negative parameters.
         for sign in [1.0, -1.0]
         {
             check_covariance("Linear", Linear::new(sign * 0.7));

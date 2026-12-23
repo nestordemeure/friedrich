@@ -24,10 +24,10 @@
 //! let fit_prior = true;
 //! let fit_kernel = true;
 //! let max_iter = 100;
-//! let convergence_fraction = 0.05;
+//! let tolerance = 0.01;
 //! let max_time = Duration::seconds(3600);
 //! gp.add_samples(&additional_inputs, &additional_outputs);
-//! gp.fit_parameters(fit_prior, fit_kernel, max_iter, convergence_fraction, max_time);
+//! gp.fit_parameters(fit_prior, fit_kernel, max_iter, tolerance, max_time);
 //!
 //! // Samples from the distribution.
 //! let new_inputs = vec![vec![1.0], vec![2.0]];
@@ -646,35 +646,37 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
     /// Fits the requested parameters and retrains the model.
     ///
-    /// The fit of the noise and kernel parameters is done by gradient descent.
-    /// It runs for a maximum of `max_iter` iterations and stops prematurely if no parameter changes by more than `convergence_fraction` times its value in one iteration
+    /// The noise and the kernel parameters are fitted by maximizing the [likelihood](GaussianProcess::likelihood), which never decreases.
+    /// The fit runs for a maximum of `max_iter` iterations and stops prematurely if the next one should improve the log-likelihood by less than `tolerance`
     /// or if it runs for more than `max_time`.
-    /// The model ends with the most likely parameters that were found.
     ///
-    /// Good default values for `max_iter`, `convergence_fraction` and `max_time` are `100`, `0.05` and `chrono::Duration::seconds(3600)` (one hour).
+    /// The fit does not change the sign of a parameter (a zero can only increase), and does not modify a noise of zero.
+    /// It finds a local optimum, which depends on the initial parameters.
+    ///
+    /// Good default values for `max_iter`, `tolerance` and `max_time` are `100`, `0.01` and `chrono::Duration::seconds(3600)` (one hour).
     ///
     /// Note that, if the `noise` parameter ends up unnaturally large after the fit, it is a good sign that the kernel is not adapted to the data.
     ///
-    /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_fit_parameters`].
+    /// Panics if a value that is not finite blocks the fit, see [`GaussianProcess::try_fit_parameters`].
     pub fn fit_parameters(&mut self,
                           fit_prior: bool,
                           fit_kernel: bool,
                           max_iter: usize,
-                          convergence_fraction: f64,
+                          tolerance: f64,
                           max_time: Duration)
     {
-        self.try_fit_parameters(fit_prior, fit_kernel, max_iter, convergence_fraction, max_time)
+        self.try_fit_parameters(fit_prior, fit_kernel, max_iter, tolerance, max_time)
             .unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Same as [`GaussianProcess::fit_parameters`] but returns an error if the Cholesky decomposition fails.
+    /// Same as [`GaussianProcess::fit_parameters`] but returns an error if a value that is not finite blocks the fit.
     ///
     /// After an error, the model keeps the best parameters that were found and stays usable.
     pub fn try_fit_parameters(&mut self,
                               fit_prior: bool,
                               fit_kernel: bool,
                               max_iter: usize,
-                              convergence_fraction: f64,
+                              tolerance: f64,
                               max_time: Duration)
                               -> Result<(), CholeskyError>
     {
@@ -690,14 +692,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         }
 
         // Fit kernel and retrains model from scratch.
-        let result = if fit_kernel
-        {
-            self.optimize_parameters(max_iter, convergence_fraction, max_time)
-        }
-        else
-        {
-            Ok(())
-        };
+        let result =
+            if fit_kernel { self.optimize_parameters(max_iter, tolerance, max_time) } else { Ok(()) };
         self.update_weights();
         result
     }

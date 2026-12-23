@@ -74,7 +74,7 @@ pub trait AutoDiffKernel<const N: usize>: Default
     ///
     /// Use the `parameters` argument and not the parameters stored in `self`, which are not differentiated.
     ///
-    /// NOTE: Due to the optimization algorithm, this function might get illegal parameters (such as negative parameters),
+    /// NOTE: The fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
     /// it is the duty of the function implementer to deal with them properly (such as using an absolute value).
     ///
     /// The gradient is not finite where a function has no derivative, such as the square root of zero.

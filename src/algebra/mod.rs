@@ -57,6 +57,13 @@ impl std::fmt::Display for CholeskyError
 
 impl std::error::Error for CholeskyError {}
 
+/// Computes the variance of some outputs.
+/// It is exactly zero if they are identical, without rounding errors.
+pub fn output_variance<S: Storage<f64, Dyn, U1>>(outputs: &SVector<S>) -> f64
+{
+    if outputs.iter().all(|&output| output == outputs[0]) { 0. } else { outputs.variance() }
+}
+
 /// Computes a covariance matrix using a given kernel and two matrices.
 /// The output has one row per row in m1 and one column per row in m2.
 pub fn make_covariance_matrix<S1: Storage<f64, Dyn, Dyn>, S2: Storage<f64, Dyn, Dyn>, K: Kernel>(
