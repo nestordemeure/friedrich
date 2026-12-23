@@ -92,3 +92,35 @@ fn corrupted_files_are_rejected()
     corrupted["covmat_cholesky"]["chol"][0][0] = 0.0.into();
     assert!(!is_valid(corrupted));
 }
+
+#[test]
+fn sample_noises_are_saved()
+{
+    let mut gp = make_model(Gaussian::default());
+    gp.add_noisy_samples(&vec![vec![5.0], vec![6.0]], &vec![0.5, 0.0], &[0.3, 0.0]);
+    let expected = Some([0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.0].as_slice());
+    assert_eq!(gp.sample_noises(), expected);
+
+    let json: Model<Gaussian> = serde_json::from_str(&serde_json::to_string(&gp).unwrap()).unwrap();
+    let binary: Model<Gaussian> = postcard::from_bytes(&postcard::to_stdvec(&gp).unwrap()).unwrap();
+    for loaded in [json, binary]
+    {
+        assert_eq!(loaded.sample_noises(), expected);
+        assert!((loaded.predict(&vec![5.0]) - gp.predict(&vec![5.0])).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn ignores_the_cholesky_epsilon_of_version_0_6()
+{
+    let json = include_str!("data/model_0_6.json").replace("\"cholesky_epsilon\":null",
+                                                           "\"cholesky_epsilon\":0.001");
+    check(serde_json::from_str(&json).unwrap(), Gaussian::default());
+
+    // The prior, the two parameters of the kernel and the noise come before the option.
+    let mut bytes = include_bytes!("data/model_0_6.postcard").to_vec();
+    assert_eq!(bytes[32], 0);
+    bytes[32] = 1;
+    bytes.splice(33..33, 0.001f64.to_le_bytes());
+    check(postcard::from_bytes(&bytes).unwrap(), Gaussian::default());
+}

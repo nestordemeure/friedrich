@@ -1,10 +1,10 @@
 //! Validation of the models that are loaded from a file.
 
 use super::GaussianProcess;
-use crate::algebra::serialization::{deserialize_cholesky, UnusedOption};
+use crate::algebra::serialization::{deserialize_cholesky, deserialize_sample_noises};
 use crate::algebra::{EMatrix, EVector};
 use crate::parameters::{kernel::Kernel, prior::Prior};
-use nalgebra::{Cholesky, Dyn};
+use nalgebra::{Cholesky, DVector, Dyn};
 
 /// The fields of a `GaussianProcess`, as they are stored in a file.
 #[derive(serde::Deserialize)]
@@ -13,8 +13,8 @@ pub struct SavedGaussianProcess<KernelType, PriorType>
     prior: PriorType,
     kernel: KernelType,
     noise: f64,
-    #[serde(rename = "cholesky_epsilon", default)]
-    unused_option: UnusedOption,
+    #[serde(alias = "cholesky_epsilon", default, deserialize_with = "deserialize_sample_noises")]
+    sample_noises: Option<DVector<f64>>,
     training_inputs: EMatrix,
     training_outputs: EVector,
     #[serde(deserialize_with = "deserialize_cholesky")]
@@ -45,11 +45,16 @@ impl<KernelType: Kernel, PriorType: Prior> TryFrom<SavedGaussianProcess<KernelTy
             return Err("the covariance matrix is not valid");
         }
 
+        if saved.sample_noises.as_ref().is_some_and(|noises| noises.nrows() != nb_samples)
+        {
+            return Err("the training data and the noise of the samples have different sizes");
+        }
+
         let weights = saved.covmat_cholesky.solve(&training_outputs);
         Ok(GaussianProcess { prior: saved.prior,
                              kernel: saved.kernel,
                              noise: saved.noise,
-                             unused_option: saved.unused_option,
+                             sample_noises: saved.sample_noises,
                              training_inputs: saved.training_inputs,
                              training_outputs: saved.training_outputs,
                              covmat_cholesky: saved.covmat_cholesky,

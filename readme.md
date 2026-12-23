@@ -19,6 +19,7 @@ This implementation lets you:
 - define a gaussian process with default parameters or using the builder pattern
 - train it on multidimensional data
 - fit the parameters (kernel, prior and noise) on the training data
+- take the noise of each sample into account, if it is known
 - pick a [kernel](https://docs.rs/friedrich/latest/friedrich/kernel/index.html), combine several of them, or define your own
 - add additional samples efficiently (`O(n^2)`) and refit the process
 - predict the mean, variance and covariance matrix for given inputs

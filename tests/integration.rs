@@ -616,3 +616,86 @@ fn set_parameters_is_equivalent_to_a_new_model()
     assert_eq!(gp.predict_mean_variance(&point), (mean, variance));
     assert_eq!((gp.kernel().ls, gp.noise()), (3.0, 0.4));
 }
+
+#[test]
+fn constant_sample_noises_are_equivalent_to_the_noise()
+{
+    let (inputs, outputs) = noisy_sine();
+    let points = vec![vec![1.1], vec![20.0]];
+    let expected = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_noise(0.5).train();
+
+    // The variances are added: 0.3² + 0.4² = 0.5²
+    let mut gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_noise(0.3)
+                                                                          .set_sample_noises(&[0.4; 40])
+                                                                          .train();
+    assert!((gp.likelihood() - expected.likelihood()).abs() < 1e-9);
+    let (means, variances): (Vec<f64>, Vec<f64>) = gp.predict_mean_variance(&points);
+    let (expected_means, expected_variances): (Vec<f64>, Vec<f64>) = expected.predict_mean_variance(&points);
+    for i in 0..points.len()
+    {
+        assert!((means[i] - expected_means[i]).abs() < 1e-9);
+        assert!((variances[i] - expected_variances[i]).abs() < 1e-9);
+    }
+
+    // The fit keeps the noise of the samples.
+    gp.fit_parameters(true, true, 20, 0.0, chrono::Duration::seconds(60));
+    assert_eq!(gp.sample_noises(), Some([0.4; 40].as_slice()));
+    assert!(gp.likelihood() > expected.likelihood());
+    let refitted =
+        GaussianProcess::new(gp.prior().clone(), *gp.kernel(), gp.noise().hypot(0.4), inputs, outputs);
+    assert!((gp.likelihood() - refitted.likelihood()).abs() < 1e-9);
+}
+
+#[test]
+fn precise_samples_have_more_weight()
+{
+    // The same input is measured two times.
+    let build = |noises: &[f64]| {
+        GaussianProcess::builder(vec![vec![1.0], vec![1.0]], vec![0.0, 1.0]).set_kernel(Gaussian::new(1.0,
+                                                                                                      1e6))
+                                                                            .set_sample_noises(noises)
+                                                                            .train()
+    };
+    // The mean is weighted by the inverse of the variances: 1 / (1 + 0.5²) = 0.8
+    let gp = build(&[1.0, 0.5]);
+    assert_eq!(gp.noise(), 0.0);
+    assert!((gp.predict(&vec![1.0]) - 0.8).abs() < 1e-3);
+
+    // Adding the samples one by one gives the same model.
+    let mut grown = GaussianProcess::builder(vec![vec![1.0]], vec![0.0]).set_kernel(Gaussian::new(1.0, 1e6))
+                                                                        .set_sample_noises(&[1.0])
+                                                                        .train();
+    grown.add_noisy_samples(&vec![1.0], &1.0, &[0.5]);
+    assert!((grown.predict(&vec![1.0]) - gp.predict(&vec![1.0])).abs() < 1e-9);
+    assert_eq!(grown.sample_noises(), gp.sample_noises());
+
+    // The model is unchanged after an error.
+    assert!(grown.try_add_noisy_samples(&vec![f64::NAN], &1.0, &[0.5]).is_err());
+    assert_eq!(grown.sample_noises(), gp.sample_noises());
+}
+
+#[test]
+fn a_fit_with_sample_noises_improves_the_likelihood()
+{
+    // The second half of the data has large errors.
+    let (inputs, _) = noisy_sine();
+    let noises: Vec<f64> = (0..40).map(|i| if i < 20 { 0.01 } else { 1.0 }).collect();
+    let outputs: Vec<f64> = inputs.iter()
+                                  .zip(&noises)
+                                  .enumerate()
+                                  .map(|(i, (x, s))| x[0].sin() + s * ((i * 37 % 41) as f64 / 12.0 - 1.7))
+                                  .collect();
+    let fit =
+        |builder: friedrich::gaussian_process::GaussianProcessBuilder<Gaussian,
+                                                             friedrich::prior::ConstantPrior>| {
+            builder.fit_kernel().train()
+        };
+    let known = fit(GaussianProcess::builder(inputs.clone(), outputs.clone()).set_sample_noises(&noises));
+    let unknown = fit(GaussianProcess::builder(inputs, outputs));
+    assert_eq!(known.noise(), 0.0);
+    assert!(known.likelihood() > unknown.likelihood() + 10.0);
+    let error = |gp: &GaussianProcess<Gaussian, friedrich::prior::ConstantPrior>| {
+        (gp.predict(&vec![2.1]) - 2.1f64.sin()).abs()
+    };
+    assert!(error(&known) < 0.02 && error(&known) < error(&unknown), "{} {}", error(&known), error(&unknown));
+}

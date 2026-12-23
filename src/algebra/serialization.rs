@@ -69,25 +69,76 @@ pub fn deserialize_cholesky<'de, D: Deserializer<'de>>(deserializer: D)
     }
 }
 
-/// Takes the place of an optional number that is no longer used.
-/// Binary formats have no field names, thus they need it to load older models.
-#[derive(Default)]
-pub struct UnusedOption;
-
-impl Serialize for UnusedOption
+/// Serializes the noise of the samples.
+///
+/// Binary formats have no field names and version 0.6 stored an optional number in this place.
+/// The noises start with a NaN, to distinguish them from this number.
+pub fn serialize_sample_noises<S: Serializer>(sample_noises: &Option<DVector<f64>>,
+                                              serializer: S)
+                                              -> Result<S::Ok, S::Error>
 {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    match sample_noises
     {
-        serializer.serialize_none()
+        None => serializer.serialize_none(),
+        Some(noises) if serializer.is_human_readable() => serializer.serialize_some(noises.as_slice()),
+        Some(noises) => serializer.serialize_some(&(f64::NAN, noises.as_slice()))
     }
 }
 
-impl<'de> Deserialize<'de> for UnusedOption
+/// Deserializes the noise of the samples, ignores the number stored by version 0.6.
+pub fn deserialize_sample_noises<'de, D: Deserializer<'de>>(deserializer: D)
+                                                            -> Result<Option<DVector<f64>>, D::Error>
 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Named
     {
-        Option::<f64>::deserialize(deserializer).map(|_| UnusedOption)
+        Noises(Vec<f64>),
+        Unused(serde::de::IgnoredAny)
     }
+
+    struct Binary(Option<Vec<f64>>);
+
+    impl<'de> Deserialize<'de> for Binary
+    {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>
+        {
+            struct BinaryVisitor;
+
+            impl<'de> Visitor<'de> for BinaryVisitor
+            {
+                type Value = Binary;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result
+                {
+                    formatter.write_str("the noise of the samples")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error>
+                {
+                    let marker: f64 =
+                        values.next_element()?.ok_or_else(|| A::Error::custom("missing marker"))?;
+                    Ok(Binary(if marker.is_nan() { values.next_element()? } else { None }))
+                }
+            }
+
+            deserializer.deserialize_tuple(2, BinaryVisitor)
+        }
+    }
+
+    let noises = if deserializer.is_human_readable()
+    {
+        match Option::<Named>::deserialize(deserializer)?
+        {
+            Some(Named::Noises(noises)) => Some(noises),
+            Some(Named::Unused(_)) | None => None
+        }
+    }
+    else
+    {
+        Option::<Binary>::deserialize(deserializer)?.and_then(|binary| binary.0)
+    };
+    Ok(noises.map(DVector::from_vec))
 }
 
 /// Format of the `RationalQuadratic` kernel when the fields have a name.

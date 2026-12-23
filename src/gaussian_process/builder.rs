@@ -1,4 +1,4 @@
-use super::{CholeskyError, GaussianProcess};
+use super::{check_sample_noises, CholeskyError, GaussianProcess};
 use crate::conversion::Input;
 use crate::parameters::kernel::Kernel;
 use crate::parameters::prior::Prior;
@@ -38,8 +38,10 @@ pub struct GaussianProcessBuilder<KernelType: Kernel, PriorType: Prior>
     prior: PriorType,
     /// Kernel used to fit the process on the data.
     kernel: KernelType,
-    /// Standard deviation of the noise of the outputs.
-    noise: f64,
+    /// Standard deviation of the noise of the outputs, if it was given by the user.
+    noise: Option<f64>,
+    /// Known standard deviation of the noise of each sample.
+    sample_noises: Option<DVector<f64>>,
     /// Type of fit to be applied.
     should_fit_kernel: bool,
     should_fit_prior: bool,
@@ -59,7 +61,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     /// The defaults are:
     /// - constant prior (0 unless fitted)
     /// - a gaussian kernel
-    /// - a noise of 10% of the standard deviation of the outputs
+    /// - a noise of 10% of the standard deviation of the outputs, or zero if the noise of each sample is given
     /// - no parameter is fitted
     /// - a fit runs for a maximum of 100 iterations or one hour, and stops if no parameter changes by more than 5% in one iteration
     pub fn new<T: Input>(training_inputs: T, training_outputs: T::InVector) -> Self
@@ -69,7 +71,6 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
         // makes builder
         let prior = PriorType::default(training_inputs.ncols());
         let kernel = KernelType::default();
-        let noise = 0.1 * training_outputs.row_variance()[0].sqrt(); // 10% of output std by default
         let should_fit_kernel = false;
         let should_fit_prior = false;
         let max_iter = 100;
@@ -77,7 +78,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
         let max_time = Duration::seconds(3600);
         GaussianProcessBuilder { prior,
                                  kernel,
-                                 noise,
+                                 noise: None,
+                                 sample_noises: None,
                                  should_fit_kernel,
                                  should_fit_prior,
                                  max_iter,
@@ -99,6 +101,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
         GaussianProcessBuilder { prior,
                                  kernel: self.kernel,
                                  noise: self.noise,
+                                 sample_noises: self.sample_noises,
                                  should_fit_kernel: self.should_fit_kernel,
                                  should_fit_prior: self.should_fit_prior,
                                  max_iter: self.max_iter,
@@ -115,7 +118,29 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
         assert!(noise >= 0.,
                 "The noise parameter should be non-negative but we tried to set it to {}",
                 noise);
-        GaussianProcessBuilder { noise, ..self }
+        GaussianProcessBuilder { noise: Some(noise), ..self }
+    }
+
+    /// Sets the known noise of each sample, as a standard deviation.
+    ///
+    /// ```rust
+    /// # use friedrich::gaussian_process::GaussianProcess;
+    /// let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
+    /// let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
+    ///
+    /// // The last two measurements are less precise.
+    /// let gp = GaussianProcess::builder(training_inputs, training_outputs)
+    ///     .set_sample_noises(&[0.1, 0.1, 0.5, 0.5])
+    ///     .fit_kernel()
+    ///     .train();
+    /// ```
+    ///
+    /// These values are not modified by the fit.
+    /// By default, there is no other noise. Use [`GaussianProcessBuilder::set_noise`] to add one that is common to all samples and can be fitted.
+    pub fn set_sample_noises(self, sample_noises: &[f64]) -> Self
+    {
+        let sample_noises = check_sample_noises(sample_noises, self.training_outputs.nrows());
+        GaussianProcessBuilder { sample_noises: Some(sample_noises), ..self }
     }
 
     /// Sets the kernel of the gaussian process.
@@ -127,6 +152,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
         GaussianProcessBuilder { prior: self.prior,
                                  kernel,
                                  noise: self.noise,
+                                 sample_noises: self.sample_noises,
                                  should_fit_kernel: self.should_fit_kernel,
                                  should_fit_prior: self.should_fit_prior,
                                  max_iter: self.max_iter,
@@ -184,12 +210,21 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
             self.kernel.heuristic_fit(&self.training_inputs, &self.training_outputs);
         }
 
+        // Uses 10% of the standard deviation of the outputs if we know nothing on the noise.
+        let default_noise = match self.sample_noises
+        {
+            Some(_) => 0.,
+            None => 0.1 * self.training_outputs.variance().sqrt()
+        };
+        let noise = self.noise.unwrap_or(default_noise);
+
         // Builds a gp.
-        let mut gp = GaussianProcess::<KernelType, PriorType>::try_new(self.prior,
-                                                                       self.kernel,
-                                                                       self.noise,
-                                                                       self.training_inputs,
-                                                                       self.training_outputs)?;
+        let mut gp = GaussianProcess::with_sample_noises(self.prior,
+                                                         self.kernel,
+                                                         noise,
+                                                         self.sample_noises,
+                                                         self.training_inputs,
+                                                         self.training_outputs)?;
 
         // Fits the model, if requested, on the training data.
         gp.try_fit_parameters(self.should_fit_prior,

@@ -73,9 +73,10 @@ pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
     kernel: KernelType,
     /// Standard deviation of the noise of the outputs, as provided by the user or deduced by the optimizer.
     noise: f64,
-    #[cfg(feature = "friedrich_serde")]
-    #[serde(rename = "cholesky_epsilon")]
-    unused_option: crate::algebra::serialization::UnusedOption,
+    /// Known standard deviation of the noise of each sample, added to `noise`.
+    #[cfg_attr(feature = "friedrich_serde",
+               serde(serialize_with = "crate::algebra::serialization::serialize_sample_noises"))]
+    sample_noises: Option<DVector<f64>>,
     /// Data used for the training.
     training_inputs: EMatrix,
     training_outputs: EVector,
@@ -84,6 +85,21 @@ pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
     /// Product of the inverse of the covariance matrix and of the outputs, stored to speed up the predictions.
     #[cfg_attr(feature = "friedrich_serde", serde(skip_serializing))]
     weights: DVector<f64>
+}
+
+/// Computes the variance of the noise of a sample.
+fn noise_variance(noise: f64, sample_noises: &Option<DVector<f64>>, index: usize) -> f64
+{
+    noise * noise + sample_noises.as_ref().map_or(0., |noises| noises[index] * noises[index])
+}
+
+/// Converts the noises given by the user.
+fn check_sample_noises(sample_noises: &[f64], nb_samples: usize) -> DVector<f64>
+{
+    assert_eq!(sample_noises.len(), nb_samples, "There should be one noise per sample.");
+    assert!(sample_noises.iter().all(|&noise| noise >= 0.),
+            "The noise of the samples should be non-negative.");
+    DVector::from_column_slice(sample_noises)
 }
 
 impl GaussianProcess<kernel::Gaussian, prior::ConstantPrior>
@@ -163,23 +179,39 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                              training_outputs: T::InVector)
                              -> Result<Self, CholeskyError>
     {
+        Self::with_sample_noises(prior,
+                                 kernel,
+                                 noise,
+                                 None,
+                                 T::into_dmatrix(training_inputs),
+                                 T::into_dvector(training_outputs))
+    }
+
+    /// Creates a new gaussian process, `sample_noises` is the known noise of each sample.
+    fn with_sample_noises(prior: PriorType,
+                          kernel: KernelType,
+                          noise: f64,
+                          sample_noises: Option<DVector<f64>>,
+                          training_inputs: DMatrix<f64>,
+                          training_outputs: DVector<f64>)
+                          -> Result<Self, CholeskyError>
+    {
         assert!(noise >= 0.,
                 "The noise parameter should be non-negative but we tried to set it to {}",
                 noise);
-        let training_inputs = T::into_dmatrix(training_inputs);
-        let training_outputs = T::into_dvector(training_outputs);
         assert_eq!(training_inputs.nrows(), training_outputs.nrows());
         // converts training data into extendable matrix
         let training_inputs = EMatrix::new(training_inputs);
         let training_outputs = EVector::new(training_outputs - prior.prior(&training_inputs.as_matrix()));
         // computes cholesky decomposition
-        let covmat_cholesky = make_cholesky_cov_matrix(&training_inputs.as_matrix(), &kernel, noise)?;
+        let covmat_cholesky = make_cholesky_cov_matrix(&training_inputs.as_matrix(), &kernel, |i| {
+            noise_variance(noise, &sample_noises, i)
+        })?;
         let weights = covmat_cholesky.solve(&training_outputs.as_vector());
         Ok(GaussianProcess { prior,
                              kernel,
                              noise,
-                             #[cfg(feature = "friedrich_serde")]
-                             unused_option: Default::default(),
+                             sample_noises,
                              training_inputs,
                              training_outputs,
                              covmat_cholesky,
@@ -205,6 +237,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     pub fn noise(&self) -> f64
     {
         self.noise
+    }
+
+    /// Returns the known noise of each sample, if it was given.
+    pub fn sample_noises(&self) -> Option<&[f64]>
+    {
+        self.sample_noises.as_ref().map(|noises| noises.as_slice())
     }
 
     /// Sets the parameters and retrains the model, without fitting them.
@@ -263,6 +301,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Adds new samples to the model.
     ///
     /// Updates the model (which is faster than retraining it from scratch) but does not refit the parameters.
+    /// Use [`GaussianProcess::add_noisy_samples`] if you know the noise of each sample.
     ///
     /// ```rust
     /// # use friedrich::gaussian_process::GaussianProcess;
@@ -290,8 +329,49 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                      outputs: &T::InVector)
                                      -> Result<(), CholeskyError>
     {
+        self.add_samples_with_sample_noises(T::to_dmatrix(inputs), T::to_dvector(outputs), None)
+    }
+
+    /// Adds new samples with a known noise to the model.
+    ///
+    /// `sample_noises` contains the standard deviation of the noise of each new sample, see [`GaussianProcessBuilder::set_sample_noises`].
+    ///
+    /// ```rust
+    /// # use friedrich::gaussian_process::GaussianProcess;
+    /// # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
+    /// # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
+    /// # let mut gp = GaussianProcess::default(training_inputs, training_outputs);
+    /// // The second measurement is less precise.
+    /// gp.add_noisy_samples(&vec![vec![0.], vec![5.]], &vec![2.0, -2.0], &[0.1, 0.5]);
+    /// ```
+    ///
+    /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_add_noisy_samples`].
+    pub fn add_noisy_samples<T: Input>(&mut self, inputs: &T, outputs: &T::InVector, sample_noises: &[f64])
+    {
+        self.try_add_noisy_samples(inputs, outputs, sample_noises).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Same as [`GaussianProcess::add_noisy_samples`] but returns an error if the Cholesky decomposition fails.
+    ///
+    /// After an error, the model is unchanged.
+    pub fn try_add_noisy_samples<T: Input>(&mut self,
+                                           inputs: &T,
+                                           outputs: &T::InVector,
+                                           sample_noises: &[f64])
+                                           -> Result<(), CholeskyError>
+    {
         let inputs = T::to_dmatrix(inputs);
-        let outputs = T::to_dvector(outputs);
+        let sample_noises = check_sample_noises(sample_noises, inputs.nrows());
+        self.add_samples_with_sample_noises(inputs, T::to_dvector(outputs), Some(sample_noises))
+    }
+
+    /// Adds new samples, their noise is optional.
+    fn add_samples_with_sample_noises(&mut self,
+                                      inputs: DMatrix<f64>,
+                                      outputs: DVector<f64>,
+                                      new_noises: Option<DVector<f64>>)
+                                      -> Result<(), CholeskyError>
+    {
         assert_eq!(inputs.nrows(), outputs.nrows());
         assert_eq!(inputs.ncols(), self.training_inputs.as_matrix().ncols());
         // grows the training matrix
@@ -299,11 +379,23 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let outputs = outputs - self.prior.prior(&inputs);
         self.training_inputs.add_rows(&inputs);
         self.training_outputs.add_rows(&outputs);
+        // samples without a known noise have a value of zero
+        let previous_noises = self.sample_noises.clone();
+        if previous_noises.is_some() || new_noises.is_some()
+        {
+            let noises = previous_noises.clone().unwrap_or_else(|| DVector::zeros(nb_old_inputs));
+            let mut noises = noises.resize_vertically(nb_old_inputs + inputs.nrows(), 0.);
+            if let Some(new_noises) = new_noises
+            {
+                noises.rows_mut(nb_old_inputs, inputs.nrows()).copy_from(&new_noises);
+            }
+            self.sample_noises = Some(noises);
+        }
         // add new rows to cholesky matrix
         match add_rows_cholesky_cov_matrix(&self.covmat_cholesky,
                                            &self.training_inputs.as_matrix(),
                                            &self.kernel,
-                                           self.noise)
+                                           |i| noise_variance(self.noise, &self.sample_noises, i))
         {
             Some(covmat_cholesky) => self.covmat_cholesky = covmat_cholesky,
             None =>
@@ -312,6 +404,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                 {
                     self.training_inputs.truncate(nb_old_inputs);
                     self.training_outputs.truncate(nb_old_inputs);
+                    self.sample_noises = previous_noises;
                     return Err(error);
                 }
             }
@@ -569,7 +662,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     fn retrain(&mut self) -> Result<(), CholeskyError>
     {
         self.covmat_cholesky =
-            make_cholesky_cov_matrix(&self.training_inputs.as_matrix(), &self.kernel, self.noise)?;
+            make_cholesky_cov_matrix(&self.training_inputs.as_matrix(), &self.kernel, |i| {
+                noise_variance(self.noise, &self.sample_noises, i)
+            })?;
         Ok(())
     }
 }

@@ -72,14 +72,14 @@ pub fn make_covariance_matrix<S1: Storage<f64, Dyn, Dyn>, S2: Storage<f64, Dyn, 
 }
 
 /// Computes the Cholesky decomposition of the covariance matrix of some inputs.
-/// Adds a given diagonal noise.
+/// Adds the variance of the noise of each row to the diagonal.
 /// Relies on the fact that only the lower triangular part of the matrix is needed for the decomposition.
 ///
 /// If the matrix is numerically singular, a small jitter is added to its diagonal.
 pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(
     inputs: &SMatrix<S>,
     kernel: &K,
-    diagonal_noise: f64)
+    noise_variance: impl Fn(usize) -> f64)
     -> Result<Cholesky<f64, Dyn>, CholeskyError>
 {
     // Empty covariance matrix
@@ -96,7 +96,7 @@ pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(
         }
 
         // adds diagonal noise
-        covmatix[(col_index, col_index)] += diagonal_noise * diagonal_noise;
+        covmatix[(col_index, col_index)] += noise_variance(col_index);
     }
 
     let variances = covmatix.diagonal();
@@ -158,7 +158,7 @@ fn is_well_conditioned(cholesky: &Cholesky<f64, Dyn>, variances: &DVector<f64>, 
 pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(cholesky: &Cholesky<f64, Dyn>,
                                                                           all_inputs: &SMatrix<S>,
                                                                           kernel: &K,
-                                                                          diagonal_noise: f64)
+                                                                          noise_variance: impl Fn(usize) -> f64)
                                                                           -> Option<Cholesky<f64, Dyn>>
 {
     // formula, for a matrix split in old and new rows :
@@ -180,7 +180,7 @@ pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(choles
     let mut covariance = make_covariance_matrix(&new_inputs, &new_inputs, kernel);
     for i in 0..nb_new
     {
-        covariance[(i, i)] += diagonal_noise * diagonal_noise;
+        covariance[(i, i)] += noise_variance(nb_old + i);
     }
     let variances = covariance.diagonal();
     covariance.gemm_tr(-1., &x, &x, 1.);

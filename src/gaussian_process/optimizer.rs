@@ -79,7 +79,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let epsilon = 1e-8;
         let learning_rate = 0.1;
 
-        let is_scalable = self.kernel.is_scalable();
+        // A known noise must not be rescaled.
+        let is_scalable = self.kernel.is_scalable() && self.sample_noises.is_none();
         let noise_index = self.kernel.nb_parameters();
         let mut parameters: Vec<_> = self.kernel
                                          .get_parameters()
