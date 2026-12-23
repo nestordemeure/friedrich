@@ -23,3 +23,7 @@ jobs:
       run: cargo test --verbose --features friedrich_ndarray
     - name: Run tests (autodiff feature)
       run: cargo test --verbose --features friedrich_autodiff
+    - name: Install the WebAssembly target
+      run: rustup target add wasm32-unknown-unknown
+    - name: Build (WebAssembly)
+      run: cargo build --verbose --lib --target wasm32-unknown-unknown
