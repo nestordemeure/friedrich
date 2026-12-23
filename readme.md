@@ -34,7 +34,12 @@ This implementation lets you:
 cargo add friedrich
 ```
 
-It requires Rust 1.89 or newer. You will also need [rand](https://crates.io/crates/rand) to sample from a model, and [chrono](https://crates.io/crates/chrono) to call `fit_parameters`.
+It requires Rust 1.89 or newer. You will also need the following crates, in a compatible version, for some uses:
+
+- [rand](https://crates.io/crates/rand) `0.10` to sample from a model
+- [chrono](https://crates.io/crates/chrono) `0.4` to call `fit_parameters`
+- [nalgebra](https://crates.io/crates/nalgebra) `0.35` to use its matrices or define your own kernels and priors
+- [ndarray](https://crates.io/crates/ndarray) `0.17` to use its arrays
 
 The following features are available:
 
