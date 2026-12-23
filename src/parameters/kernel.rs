@@ -91,7 +91,8 @@ pub trait Kernel: Default
 /// Provides a rough estimate for the bandwidth.
 ///
 /// Use the mean distance between points as a baseline for the bandwidth.
-fn fit_bandwidth_mean<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> f64
+/// Returns `None` if all the points are identical.
+fn fit_bandwidth_mean<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> Option<f64>
 {
     // Builds the sum of all distances between different samples.
     let mut sum_distances = 0.;
@@ -109,13 +110,14 @@ fn fit_bandwidth_mean<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -
     let nb_distances = ((nb_samples * nb_samples - nb_samples) / 2) as f64;
 
     // Mean distance.
-    sum_distances / nb_distances
+    Some(sum_distances / nb_distances).filter(|&d| d > 0.)
 }
 
 /// Outputs the variance of the outputs as a best guess of the amplitude.
-fn fit_amplitude_var<S: Storage<f64, Dyn, U1>>(training_outputs: &SVector<S>) -> f64
+/// Returns `None` if all the outputs are identical.
+fn fit_amplitude_var<S: Storage<f64, Dyn, U1>>(training_outputs: &SVector<S>) -> Option<f64>
 {
-    training_outputs.variance()
+    Some(training_outputs.variance()).filter(|&v| v > 0.)
 }
 
 //---------------------------------------------------------------------------------------
@@ -466,7 +468,8 @@ impl Kernel for Polynomial
 
         let grad_c = self.d * inner_term.powf(self.d - 1.);
         let grad_alpha = x * grad_c;
-        let grad_d = inner_term.ln() * inner_term.powf(self.d);
+        // The limit is zero when the inner term goes to zero, there is no derivative below it.
+        let grad_d = if inner_term > 0. { inner_term.ln() * inner_term.powf(self.d) } else { 0. };
 
         vec![grad_alpha, grad_c, grad_d]
     }
@@ -595,8 +598,8 @@ impl Kernel for SquaredExp
                                                                             training_inputs: &SMatrix<SM>,
                                                                             training_outputs: &SVector<SV>)
     {
-        self.ls = fit_bandwidth_mean(training_inputs);
-        self.ampl = fit_amplitude_var(training_outputs);
+        self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
 }
 
@@ -619,7 +622,7 @@ pub struct Exponential
 
 impl Exponential
 {
-    /// Construct a new squared exponential kernel.
+    /// Construct a new exponential kernel.
     pub fn new(ls: f64, ampl: f64) -> Exponential
     {
         Exponential { ls, ampl }
@@ -651,7 +654,7 @@ impl Kernel for Exponential
         true
     }
 
-    /// The squared exponential kernel function.
+    /// The exponential kernel function.
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                     x1: &SRowVector<S1>,
                                                                     x2: &SRowVector<S2>)
@@ -700,8 +703,8 @@ impl Kernel for Exponential
                                                                             training_inputs: &SMatrix<SM>,
                                                                             training_outputs: &SVector<SV>)
     {
-        self.ls = fit_bandwidth_mean(training_inputs);
-        self.ampl = fit_amplitude_var(training_outputs);
+        self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
 }
 
@@ -807,8 +810,8 @@ impl Kernel for Matern1
                                                                             training_inputs: &SMatrix<SM>,
                                                                             training_outputs: &SVector<SV>)
     {
-        self.ls = fit_bandwidth_mean(training_inputs);
-        self.ampl = fit_amplitude_var(training_outputs);
+        self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
 }
 
@@ -915,8 +918,8 @@ impl Kernel for Matern2
                                                                             training_inputs: &SMatrix<SM>,
                                                                             training_outputs: &SVector<SV>)
     {
-        self.ls = fit_bandwidth_mean(training_inputs);
-        self.ampl = fit_amplitude_var(training_outputs);
+        self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
 }
 
@@ -1196,6 +1199,13 @@ mod tests
     fn polynomial_gradient()
     {
         check_gradient("Polynomial", Polynomial::new(0.8, 0.6, 1.7));
+    }
+
+    #[test]
+    fn polynomial_gradient_is_finite_at_zero()
+    {
+        let zero = RowDVector::from_vec(vec![0.0]);
+        assert_eq!(Polynomial::default().gradient(&zero, &zero), vec![0.0, 1.0, 0.0]);
     }
 
     // The optimizer can make the length scale and the amplitude negative.

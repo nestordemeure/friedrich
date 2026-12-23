@@ -238,6 +238,11 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         for i in 1..=max_iter
         {
             let (scale, gradients) = self.scaled_gradient_marginal_likelihood();
+            if scale <= 0.
+            {
+                // The prior fits the data perfectly.
+                break;
+            }
 
             let mut had_significant_progress = false;
             for p in 0..parameters.len()

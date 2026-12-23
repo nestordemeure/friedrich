@@ -129,6 +129,7 @@ impl Input for Vec<Vec<f64>>
         let nb_rows = m.len();
         assert_ne!(nb_rows, 0);
         let nb_cols = m[0].len();
+        assert!(m.iter().all(|row| row.len() == nb_cols), "All the rows should have the same length.");
         DMatrix::from_fn(nb_rows, nb_cols, |r, c| m[r][c])
     }
 
@@ -136,6 +137,12 @@ impl Input for Vec<Vec<f64>>
     fn to_dvector(v: &Self::InVector) -> DVector<f64>
     {
         DVector::from_column_slice(v)
+    }
+
+    /// Converts an input vector to a DVector.
+    fn into_dvector(v: Self::InVector) -> DVector<f64>
+    {
+        DVector::from_vec(v)
     }
 
     /// Converts a DVector to an output vector.

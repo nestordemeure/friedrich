@@ -15,7 +15,7 @@ use nalgebra::{storage::Storage, Dyn, U1};
 
 /// The Prior trait.
 ///
-/// User-defined kernels should implement this trait.
+/// User-defined priors should implement this trait.
 pub trait Prior
 {
     /// Default value for the prior.
@@ -114,7 +114,7 @@ pub struct LinearPrior
 impl LinearPrior
 {
     /// Constructs a new linear prior.
-    /// The first row of w is the bias such that `prior = [1|input] * w`
+    /// It returns `input * weights + intercept`.
     pub fn new(weights: DVector<f64>, intercept: f64) -> Self
     {
         LinearPrior { weights, intercept }
@@ -141,11 +141,12 @@ impl Prior for LinearPrior
                                                                           training_outputs: &SVector<SV>)
     {
         // Solve linear system using an SVD decomposition.
-        let weights = training_inputs.clone()
-                                     .insert_column(0, 1.) // Add constant term for non-zero intercept.
-                                     .svd(true, true)
-                                     .solve(training_outputs, 0.)
-                                     .expect("Linear prior fit : solve failed.");
+        let svd = training_inputs.clone()
+                                 .insert_column(0, 1.) // Add constant term for non-zero intercept.
+                                 .svd(true, true);
+        // Ignores the directions in which the inputs do not vary.
+        let epsilon = 1e-12 * svd.singular_values.max();
+        let weights = svd.solve(training_outputs, epsilon).expect("Linear prior fit : solve failed.");
 
         // TODO Solve cannot be used with qr and full_piv_lu due to issue 667
         //  (https://github.com/rustsim/nalgebra/issues/667).

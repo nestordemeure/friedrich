@@ -346,3 +346,40 @@ fn sample_at_supports_singular_covariances()
         }
     }
 }
+
+#[test]
+fn default_supports_degenerate_data()
+{
+    let check = |inputs: &[f64], outputs: &[f64], expected: f64| {
+        let gp =
+            GaussianProcess::default(inputs.iter().map(|&x| vec![x]).collect::<Vec<_>>(), outputs.to_vec());
+        let prediction: f64 = gp.predict(&vec![1.0]);
+        assert!((prediction - expected).abs() < 1e-3, "{inputs:?} {outputs:?}: got {prediction}");
+    };
+    check(&[1.0], &[2.0], 2.0);
+    check(&[1.0, 2.0, 3.0], &[2.0, 2.0, 2.0], 2.0);
+    check(&[1.0, 2.0, 3.0], &[0.0, 0.0, 0.0], 0.0);
+    check(&[1.0, 1.0, 1.0], &[1.0, 2.0, 3.0], 2.0);
+}
+
+#[test]
+fn jitter_does_not_hide_small_points()
+{
+    // The variance of the kernel goes from 1 to 1e12.
+    let f = |x: f64| 1.0 + x - 0.5 * x.powi(2) + 0.01 * x.powi(3);
+    let inputs: Vec<Vec<f64>> = (0..40).map(|i| vec![10f64.powf(-2.0 + i as f64 * 0.1)]).collect();
+    let outputs: Vec<f64> = inputs.iter().map(|x| f(x[0])).collect();
+    let kernel = friedrich::kernel::Polynomial::new(1.0, 1.0, 3.0);
+    let gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(0.0).train();
+
+    let (mean, variance): (f64, f64) = gp.predict_mean_variance(&vec![0.05]);
+    assert!((mean - f(0.05)).abs() < 1e-6, "got {mean}, expected {}", f(0.05));
+    assert!(variance < 1e-6, "got a variance of {variance}");
+}
+
+#[test]
+#[should_panic(expected = "same length")]
+fn rows_of_different_lengths_are_rejected()
+{
+    GaussianProcess::default(vec![vec![1.0], vec![2.0, 3.0]], vec![0.0, 1.0]);
+}
