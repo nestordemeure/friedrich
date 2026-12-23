@@ -647,8 +647,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Fits the requested parameters and retrains the model.
     ///
     /// The noise and the kernel parameters are fitted by maximizing the [likelihood](GaussianProcess::likelihood), which never decreases.
+    /// The prior is fitted before them, with its own method.
     /// The fit runs for a maximum of `max_iter` iterations and stops prematurely if the next one should improve the log-likelihood by less than `tolerance`
-    /// or if it runs for more than `max_time`.
+    /// or if it runs for more than `max_time`, which is checked between iterations.
     /// It also stops if it cannot find better parameters.
     ///
     /// The fit does not modify a noise of zero, and does not change the sign of a parameter (a zero can only increase) unless [`Kernel::can_change_sign`] allows it.
@@ -672,7 +673,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
     /// Same as [`GaussianProcess::fit_parameters`] but returns an error if a value that is not finite blocks the fit.
     ///
-    /// After an error, the model keeps the best parameters that were found and stays usable.
+    /// After an error, the model keeps the best parameters that were found and stays usable, unless the fit of a custom prior gave values that are not finite.
     pub fn try_fit_parameters(&mut self,
                               fit_prior: bool,
                               fit_kernel: bool,
@@ -688,6 +689,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                 self.training_outputs.as_vector() + self.prior.prior(&self.training_inputs.as_matrix());
             self.prior.fit(&self.training_inputs.as_matrix(), &training_outputs);
             let training_outputs = training_outputs - self.prior.prior(&self.training_inputs.as_matrix());
+            check_outputs(&training_outputs)?;
             self.training_outputs.assign(&training_outputs);
             // NOTE: Adding and subtracting each time we fit a prior might be numerically unwise.
         }

@@ -1032,3 +1032,76 @@ fn negative_zero_is_a_zero()
     };
     assert_eq!(fit(-0.), fit(0.));
 }
+
+#[test]
+fn linear_prior_supports_inputs_that_are_far_from_zero()
+{
+    use friedrich::prior::{LinearPrior, Prior};
+    use nalgebra::{DMatrix, DVector};
+    // Timestamps in seconds and in milliseconds.
+    for (start, day) in [(1.7e9, 86400.), (1.7e12, 86400e3)]
+    {
+        let inputs = DMatrix::from_fn(30, 1, |i, _| start + day * i as f64);
+        let outputs = DVector::from_fn(30, |i, _| 10. + i as f64);
+        let mut prior = LinearPrior::default(1);
+        prior.fit(&inputs, &outputs);
+        let prediction = prior.prior(&DMatrix::from_element(1, 1, start + 365. * day))[0];
+        assert!((prediction - 375.).abs() < 1e-3, "predicted {prediction}");
+    }
+
+    // Columns of very different scales, the last one is constant and has no influence.
+    let inputs = DMatrix::from_fn(30, 3, |i, j| match j
+    {
+        0 => 1e-4 * i as f64,
+        1 => 1e9 * (i * i % 7) as f64,
+        _ => 0.1
+    });
+    let outputs = DVector::from_fn(30, |i, _| 3. + 1e4 * inputs[(i, 0)] + 1e-9 * inputs[(i, 1)]);
+    let mut prior = LinearPrior::default(3);
+    prior.fit(&inputs, &outputs);
+    assert!((prior.weights[0] - 1e4).abs() < 1e-6, "{prior:?}");
+    assert!((prior.weights[1] - 1e-9).abs() < 1e-18, "{prior:?}");
+    assert_eq!(prior.weights[2], 0.);
+    assert!((prior.intercept - 3.).abs() < 1e-9, "{prior:?}");
+}
+
+/// A prior whose fit fails.
+struct BrokenPrior(f64);
+
+impl friedrich::prior::Prior for BrokenPrior
+{
+    fn default(_input_dimension: usize) -> Self
+    {
+        BrokenPrior(0.)
+    }
+
+    fn prior<S: Storage<f64, Dyn, Dyn>>(&self, input: &friedrich::SMatrix<S>) -> nalgebra::DVector<f64>
+    {
+        nalgebra::DVector::from_element(input.nrows(), self.0)
+    }
+
+    fn fit<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                          _training_inputs: &friedrich::SMatrix<SM>,
+                                                                          _training_outputs: &friedrich::SVector<SV>)
+    {
+        self.0 = f64::NAN;
+    }
+}
+
+#[test]
+fn fitted_prior_that_is_not_finite_is_an_error()
+{
+    let (inputs, outputs) = make_noisy_sine();
+    let prior = <BrokenPrior as friedrich::prior::Prior>::default(1);
+    let builder = GaussianProcess::builder(inputs, outputs).set_prior(prior).fit_prior();
+    assert!(builder.try_train().is_err());
+}
+
+#[test]
+#[should_panic(expected = "OnColumns: there is no column 3")]
+fn on_columns_names_the_missing_column()
+{
+    let (inputs, outputs) = make_noisy_sine();
+    let kernel = friedrich::kernel::OnColumns::new(vec![3], Gaussian::default());
+    let _ = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).fit_kernel().try_train();
+}

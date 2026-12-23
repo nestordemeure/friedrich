@@ -546,6 +546,9 @@ fn select_columns<'a, S: Storage<f64, U1, Dyn>>(row: &SRowVector<S>,
     };
     for (value, &column) in values.iter_mut().zip(columns)
     {
+        assert!(column < row.len(),
+                "OnColumns: there is no column {column}, the inputs have {} columns.",
+                row.len());
         *value = row[column];
     }
     MatrixView::from_slice_generic(values, U1, Dyn(nb_columns))
@@ -625,6 +628,12 @@ impl<K: Kernel> Kernel for OnColumns<K>
         }
         else
         {
+            for &column in &self.columns
+            {
+                assert!(column < training_inputs.ncols(),
+                        "OnColumns: there is no column {column}, the inputs have {} columns.",
+                        training_inputs.ncols());
+            }
             self.kernel.heuristic_fit(&training_inputs.select_columns(&self.columns), training_outputs)
         }
     }
