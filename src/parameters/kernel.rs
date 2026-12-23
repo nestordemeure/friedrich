@@ -1034,7 +1034,7 @@ impl Kernel for Multiquadric
 {
     fn nb_parameters(&self) -> usize
     {
-        2
+        1
     }
 
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -1042,7 +1042,7 @@ impl Kernel for Multiquadric
                                                                     x2: &SRowVector<S2>)
                                                                     -> f64
     {
-        (x1 - x2).norm_squared().hypot(self.c)
+        (x1 - x2).norm().hypot(self.c)
     }
 
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -1061,7 +1061,7 @@ impl Kernel for Multiquadric
 
     fn set_parameters(&mut self, parameters: &[f64])
     {
-        self.c = parameters[1];
+        self.c = parameters[0];
     }
 }
 
@@ -1236,6 +1236,12 @@ mod tests
     fn hyper_tan_gradient()
     {
         check_gradient("HyperTan", HyperTan::new(0.4, 0.3));
+    }
+
+    #[test]
+    fn multiquadric_gradient()
+    {
+        check_gradient("Multiquadric", Multiquadric::new(0.7));
     }
 
     #[test]
