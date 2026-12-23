@@ -14,7 +14,7 @@ fn interpolation_and_low_variance_at_training_points()
     let gp = make_gp();
 
     let inputs = vec![vec![0.0], vec![1.0], vec![2.0], vec![3.0], vec![4.0]];
-    let expected = vec![0.0, 1.0, 0.0, -1.0, 0.0];
+    let expected = [0.0, 1.0, 0.0, -1.0, 0.0];
 
     let means: Vec<f64> = gp.predict(&inputs);
     let vars: Vec<f64> = gp.predict_variance(&inputs);
