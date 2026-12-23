@@ -418,3 +418,30 @@ fn linear_and_polynomial_fits_find_the_offset()
         }
     }
 }
+
+#[test]
+fn ard_fit_finds_the_useful_dimension()
+{
+    let inputs: Vec<Vec<f64>> =
+        (0..50).map(|i| vec![i as f64 * 0.12, 100.0 * ((i * 17 % 50) as f64 / 50.0)]).collect();
+    let outputs: Vec<f64> = inputs.iter().map(|x| x[0].sin()).collect();
+    let gp = GaussianProcess::builder(inputs, outputs).set_kernel(friedrich::kernel::GaussianArd::default())
+                                                      .fit_kernel()
+                                                      .train();
+    // Relative to the range of each dimension.
+    let (useful, useless) = (gp.kernel.ls[0] / 6.0, gp.kernel.ls[1] / 100.0);
+    assert!(useless > 5.0 * useful, "useful {useful}, useless {useless}");
+}
+
+#[test]
+fn periodic_kernel_extrapolates()
+{
+    let inputs: Vec<Vec<f64>> = (0..40).map(|i| vec![i as f64 * 0.1]).collect();
+    let outputs: Vec<f64> = inputs.iter().map(|x| (std::f64::consts::PI * x[0]).sin()).collect();
+    let gp = GaussianProcess::builder(inputs, outputs).set_kernel(friedrich::kernel::Periodic::new(1.0,
+                                                                                                   2.1, 1.0))
+                                                      .fit_kernel()
+                                                      .train();
+    let prediction: f64 = gp.predict(&vec![8.5]);
+    assert!((prediction - 1.0).abs() < 0.1, "got {prediction} with a period of {}", gp.kernel.period);
+}

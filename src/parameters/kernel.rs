@@ -150,6 +150,34 @@ fn fit_input_square<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> 
     Some(training_inputs.norm_squared() / training_inputs.nrows() as f64).filter(|&v| v > 0.)
 }
 
+/// Provides a rough estimate for the bandwidth of each input dimension.
+///
+/// They are such that the typical scaled distance between two points is close to one.
+fn fit_bandwidth_per_dimension<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> Vec<f64>
+{
+    let nb_dimensions = training_inputs.ncols() as f64;
+    training_inputs.column_iter()
+                   .map(|column| {
+                       // The mean squared difference between two values is two times the variance.
+                       let bandwidth = (2. * nb_dimensions * column.variance()).sqrt();
+                       if bandwidth > 0. { bandwidth } else { 1. }
+                   })
+                   .collect()
+}
+
+/// Computes the squared distance between two row vectors after a division by the length scale of each dimension.
+fn scaled_distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(x1: &SRowVector<S1>,
+                                                                                 x2: &SRowVector<S2>,
+                                                                                 ls: &[f64])
+                                                                                 -> f64
+{
+    x1.iter()
+      .zip(x2.iter())
+      .zip(ls.iter().copied().chain(std::iter::repeat(1.)))
+      .map(|((a, b), l)| ((a - b) / l).powi(2))
+      .sum()
+}
+
 //---------------------------------------------------------------------------------------
 // KERNEL COMBINAISON
 
@@ -983,6 +1011,7 @@ impl Kernel for Matern2
 ///
 /// It comes from support vector machines, where it is also called the sigmoid kernel.
 /// Use it to reproduce such a model, or if you know that it is valid for your data.
+/// Prefer [`NeuralNetwork`] to model functions that look like the output of a neural network, it is always valid.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct HyperTan
@@ -1208,6 +1237,546 @@ impl Kernel for RationalQuadratic
     }
 }
 
+//-----------------------------------------------
+
+/// The Constant Kernel.
+///
+/// k(x,y) = A
+///
+/// It is meant to be combined with other kernels.
+/// Multiply by it to give an amplitude to a kernel that has none, add it to model an unknown offset of the outputs.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct Constant
+{
+    /// The amplitude of the kernel.
+    pub ampl: f64
+}
+
+impl Constant
+{
+    /// Constructs a new Constant kernel.
+    pub fn new(ampl: f64) -> Constant
+    {
+        Constant { ampl }
+    }
+}
+
+/// Constructs the default Constant kernel.
+///
+/// The defaults are:
+/// - ampl = 1
+impl Default for Constant
+{
+    fn default() -> Constant
+    {
+        Constant { ampl: 1f64 }
+    }
+}
+
+impl Kernel for Constant
+{
+    fn nb_parameters(&self) -> usize
+    {
+        1
+    }
+
+    fn is_scalable(&self) -> bool
+    {
+        true
+    }
+
+    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                    _x1: &SRowVector<S1>,
+                                                                    _x2: &SRowVector<S2>)
+                                                                    -> f64
+    {
+        self.ampl.abs()
+    }
+
+    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                      _x1: &SRowVector<S1>,
+                                                                      _x2: &SRowVector<S2>)
+                                                                      -> Vec<f64>
+    {
+        vec![self.ampl.signum()]
+    }
+
+    fn rescale(&mut self, scale: f64)
+    {
+        self.ampl *= scale;
+    }
+
+    fn get_parameters(&self) -> Vec<f64>
+    {
+        vec![self.ampl]
+    }
+
+    fn set_parameters(&mut self, parameters: &[f64])
+    {
+        self.ampl = parameters[0];
+    }
+
+    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                            _training_inputs: &SMatrix<SM>,
+                                                                            training_outputs: &SVector<SV>)
+    {
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+    }
+}
+
+//-----------------------------------------------
+
+/// The Periodic Kernel, also called the Exp-Sine-Squared kernel.
+///
+/// k(x,y) = A exp(-2 Σ sin²(π(x_i-y_i)/p) / l²)
+///
+/// Where A is the amplitude, l the length scale and p the period, which is shared by all the input dimensions.
+///
+/// Use it for functions that repeat themselves.
+/// Multiply it by a [`Gaussian`] if the pattern changes slowly.
+///
+/// The fit only improves the period locally, start from a value that is close to the expected one.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct Periodic
+{
+    /// The length scale of the kernel, relative to the period.
+    pub ls: f64,
+    /// The distance between repetitions.
+    pub period: f64,
+    /// The amplitude of the kernel.
+    pub ampl: f64
+}
+
+impl Periodic
+{
+    /// Constructs a new Periodic kernel.
+    pub fn new(ls: f64, period: f64, ampl: f64) -> Periodic
+    {
+        Periodic { ls, period, ampl }
+    }
+}
+
+/// Constructs the default Periodic kernel.
+///
+/// The defaults are:
+/// - ls = 1
+/// - period = 1
+/// - ampl = 1
+impl Default for Periodic
+{
+    fn default() -> Periodic
+    {
+        Periodic { ls: 1f64, period: 1f64, ampl: 1f64 }
+    }
+}
+
+impl Kernel for Periodic
+{
+    fn nb_parameters(&self) -> usize
+    {
+        3
+    }
+
+    fn is_scalable(&self) -> bool
+    {
+        true
+    }
+
+    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                    x1: &SRowVector<S1>,
+                                                                    x2: &SRowVector<S2>)
+                                                                    -> f64
+    {
+        let sum: f64 = x1.iter()
+                         .zip(x2.iter())
+                         .map(|(a, b)| (std::f64::consts::PI * (a - b) / self.period).sin().powi(2))
+                         .sum();
+        self.ampl.abs() * (-2. * sum / self.ls.powi(2)).exp()
+    }
+
+    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                      x1: &SRowVector<S1>,
+                                                                      x2: &SRowVector<S2>)
+                                                                      -> Vec<f64>
+    {
+        let mut sum = 0.;
+        let mut sum_period = 0.;
+        for (a, b) in x1.iter().zip(x2.iter())
+        {
+            let angle = std::f64::consts::PI * (a - b) / self.period;
+            let (sin, cos) = angle.sin_cos();
+            sum += sin * sin;
+            sum_period += angle * sin * cos;
+        }
+        let exponential = (-2. * sum / self.ls.powi(2)).exp();
+        let kernel = self.ampl.abs() * exponential;
+        let grad_ls = kernel * 4. * sum / self.ls.powi(3);
+        let grad_period = kernel * 4. * sum_period / (self.ls.powi(2) * self.period);
+        let grad_ampl = self.ampl.signum() * exponential;
+        vec![grad_ls, grad_period, grad_ampl]
+    }
+
+    fn rescale(&mut self, scale: f64)
+    {
+        self.ampl *= scale;
+    }
+
+    fn get_parameters(&self) -> Vec<f64>
+    {
+        vec![self.ls, self.period, self.ampl]
+    }
+
+    fn set_parameters(&mut self, parameters: &[f64])
+    {
+        self.ls = parameters[0];
+        self.period = parameters[1];
+        self.ampl = parameters[2];
+    }
+
+    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                            _training_inputs: &SMatrix<SM>,
+                                                                            training_outputs: &SVector<SV>)
+    {
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+    }
+}
+
+//-----------------------------------------------
+
+/// The Gaussian kernel with one length scale per input dimension.
+///
+/// k(x,y) = A exp(-r² / 2)
+///
+/// Where A is the amplitude, l_i the length scale of the input dimension i, and r² = Σ (x_i-y_i)²/l_i².
+///
+/// Use it when the input dimensions have different units or do not have the same importance.
+/// The fit gives a large length scale to the dimensions that have little influence on the output.
+///
+/// There is one length scale per input dimension (this is known as Automatic Relevance Determination).
+/// They are set when the kernel is fitted by the builder, otherwise give one value per dimension.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct GaussianArd
+{
+    /// The length scale of each input dimension, a missing value is equivalent to one.
+    pub ls: Vec<f64>,
+    /// The amplitude of the kernel.
+    pub ampl: f64
+}
+
+impl GaussianArd
+{
+    /// Constructs a new Gaussian kernel with one length scale per dimension.
+    pub fn new(ls: Vec<f64>, ampl: f64) -> GaussianArd
+    {
+        GaussianArd { ls, ampl }
+    }
+}
+
+/// Constructs the default Gaussian kernel with one length scale per dimension.
+///
+/// The defaults are:
+/// - ls = 1 for all dimensions
+/// - ampl = 1
+impl Default for GaussianArd
+{
+    fn default() -> GaussianArd
+    {
+        GaussianArd { ls: vec![], ampl: 1f64 }
+    }
+}
+
+impl Kernel for GaussianArd
+{
+    fn nb_parameters(&self) -> usize
+    {
+        self.ls.len() + 1
+    }
+
+    fn is_scalable(&self) -> bool
+    {
+        true
+    }
+
+    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                    x1: &SRowVector<S1>,
+                                                                    x2: &SRowVector<S2>)
+                                                                    -> f64
+    {
+        self.ampl.abs() * (-scaled_distance_squared(x1, x2, &self.ls) / 2.).exp()
+    }
+
+    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                      x1: &SRowVector<S1>,
+                                                                      x2: &SRowVector<S2>)
+                                                                      -> Vec<f64>
+    {
+        let exponential = (-scaled_distance_squared(x1, x2, &self.ls) / 2.).exp();
+        let factor = self.ampl.abs() * exponential;
+        let grad_ampl = self.ampl.signum() * exponential;
+        // d(r²)/d(l_i) = -2 (x_i-y_i)² / l_i³
+        x1.iter()
+          .zip(x2.iter())
+          .zip(&self.ls)
+          .map(|((a, b), l)| factor * (a - b).powi(2) / l.powi(3))
+          .chain([grad_ampl])
+          .collect()
+    }
+
+    fn rescale(&mut self, scale: f64)
+    {
+        self.ampl *= scale;
+    }
+
+    fn get_parameters(&self) -> Vec<f64>
+    {
+        self.ls.iter().copied().chain([self.ampl]).collect()
+    }
+
+    fn set_parameters(&mut self, parameters: &[f64])
+    {
+        let (ampl, ls) = parameters.split_last().expect("There should be at least one parameter.");
+        self.ls.copy_from_slice(ls);
+        self.ampl = *ampl;
+    }
+
+    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                            training_inputs: &SMatrix<SM>,
+                                                                            training_outputs: &SVector<SV>)
+    {
+        self.ls = fit_bandwidth_per_dimension(training_inputs);
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+    }
+}
+
+//-----------------------------------------------
+
+/// The Matèrn2 kernel with one length scale per input dimension.
+///
+/// k(x,y) = A (1 + sqrt(5)r + 5r²/3) exp(-sqrt(5)r)
+///
+/// Where A is the amplitude, l_i the length scale of the input dimension i, and r² = Σ (x_i-y_i)²/l_i².
+///
+/// Use it when the input dimensions have different units or do not have the same importance.
+/// The fit gives a large length scale to the dimensions that have little influence on the output.
+///
+/// There is one length scale per input dimension (this is known as Automatic Relevance Determination).
+/// They are set when the kernel is fitted by the builder, otherwise give one value per dimension.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct Matern2Ard
+{
+    /// The length scale of each input dimension, a missing value is equivalent to one.
+    pub ls: Vec<f64>,
+    /// The amplitude of the kernel.
+    pub ampl: f64
+}
+
+impl Matern2Ard
+{
+    /// Constructs a new Matèrn2 kernel with one length scale per dimension.
+    pub fn new(ls: Vec<f64>, ampl: f64) -> Matern2Ard
+    {
+        Matern2Ard { ls, ampl }
+    }
+}
+
+/// Constructs the default Matèrn2 kernel with one length scale per dimension.
+///
+/// The defaults are:
+/// - ls = 1 for all dimensions
+/// - ampl = 1
+impl Default for Matern2Ard
+{
+    fn default() -> Matern2Ard
+    {
+        Matern2Ard { ls: vec![], ampl: 1f64 }
+    }
+}
+
+impl Kernel for Matern2Ard
+{
+    fn nb_parameters(&self) -> usize
+    {
+        self.ls.len() + 1
+    }
+
+    fn is_scalable(&self) -> bool
+    {
+        true
+    }
+
+    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                    x1: &SRowVector<S1>,
+                                                                    x2: &SRowVector<S2>)
+                                                                    -> f64
+    {
+        let x = (5. * scaled_distance_squared(x1, x2, &self.ls)).sqrt();
+        self.ampl.abs() * (1. + x + x * x / 3.) * (-x).exp()
+    }
+
+    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                      x1: &SRowVector<S1>,
+                                                                      x2: &SRowVector<S2>)
+                                                                      -> Vec<f64>
+    {
+        let x = (5. * scaled_distance_squared(x1, x2, &self.ls)).sqrt();
+        let exponential = (-x).exp();
+        let factor = self.ampl.abs() * 5. / 3. * (1. + x) * exponential;
+        let grad_ampl = self.ampl.signum() * (1. + x + x * x / 3.) * exponential;
+        // d(r²)/d(l_i) = -2 (x_i-y_i)² / l_i³
+        x1.iter()
+          .zip(x2.iter())
+          .zip(&self.ls)
+          .map(|((a, b), l)| factor * (a - b).powi(2) / l.powi(3))
+          .chain([grad_ampl])
+          .collect()
+    }
+
+    fn rescale(&mut self, scale: f64)
+    {
+        self.ampl *= scale;
+    }
+
+    fn get_parameters(&self) -> Vec<f64>
+    {
+        self.ls.iter().copied().chain([self.ampl]).collect()
+    }
+
+    fn set_parameters(&mut self, parameters: &[f64])
+    {
+        let (ampl, ls) = parameters.split_last().expect("There should be at least one parameter.");
+        self.ls.copy_from_slice(ls);
+        self.ampl = *ampl;
+    }
+
+    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                            training_inputs: &SMatrix<SM>,
+                                                                            training_outputs: &SVector<SV>)
+    {
+        self.ls = fit_bandwidth_per_dimension(training_inputs);
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+    }
+}
+
+//-----------------------------------------------
+
+/// The Neural Network Kernel, also called the arcsine kernel.
+///
+/// k(x,y) = A 2/π asin(2(b + wx^Ty) / sqrt((1 + 2(b + wx^Tx))(1 + 2(b + wy^Ty))))
+///
+/// Where A is the amplitude, b the variance of the bias and w the variance of the weights.
+///
+/// It is the limit of a neural network with one hidden layer when its number of neurons goes to infinity.
+/// Use it for functions with sudden changes near the origin that become flat away from it, such as steps.
+/// Center the inputs, as it is not invariant by translation.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct NeuralNetwork
+{
+    /// The variance of the bias.
+    pub bias: f64,
+    /// The variance of the weights.
+    pub weight: f64,
+    /// The amplitude of the kernel.
+    pub ampl: f64
+}
+
+impl NeuralNetwork
+{
+    /// Constructs a new Neural Network kernel.
+    pub fn new(bias: f64, weight: f64, ampl: f64) -> NeuralNetwork
+    {
+        NeuralNetwork { bias, weight, ampl }
+    }
+}
+
+/// Constructs the default Neural Network kernel.
+///
+/// The defaults are:
+/// - bias = 1
+/// - weight = 1
+/// - ampl = 1
+impl Default for NeuralNetwork
+{
+    fn default() -> NeuralNetwork
+    {
+        NeuralNetwork { bias: 1f64, weight: 1f64, ampl: 1f64 }
+    }
+}
+
+impl Kernel for NeuralNetwork
+{
+    fn nb_parameters(&self) -> usize
+    {
+        3
+    }
+
+    fn is_scalable(&self) -> bool
+    {
+        true
+    }
+
+    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                    x1: &SRowVector<S1>,
+                                                                    x2: &SRowVector<S2>)
+                                                                    -> f64
+    {
+        let (bias, weight) = (self.bias.abs(), self.weight.abs());
+        let product = 2. * (bias + weight * x1.dot(x2));
+        let d1 = 1. + 2. * (bias + weight * x1.norm_squared());
+        let d2 = 1. + 2. * (bias + weight * x2.norm_squared());
+        self.ampl.abs() * std::f64::consts::FRAC_2_PI * (product / (d1 * d2).sqrt()).asin()
+    }
+
+    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                      x1: &SRowVector<S1>,
+                                                                      x2: &SRowVector<S2>)
+                                                                      -> Vec<f64>
+    {
+        let (bias, weight) = (self.bias.abs(), self.weight.abs());
+        let (x12, x11, x22) = (x1.dot(x2), x1.norm_squared(), x2.norm_squared());
+        let product = 2. * (bias + weight * x12);
+        let d1 = 1. + 2. * (bias + weight * x11);
+        let d2 = 1. + 2. * (bias + weight * x22);
+        let norm = (d1 * d2).sqrt();
+        let sine = product / norm;
+        // d(asin(sine)) = d(sine) / sqrt(1 - sine²)
+        let factor = self.ampl.abs() * std::f64::consts::FRAC_2_PI / (norm * (1. - sine * sine).sqrt());
+        let grad_bias = self.bias.signum() * factor * (2. - product * (1. / d1 + 1. / d2));
+        let grad_weight = self.weight.signum() * factor * (2. * x12 - product * (x11 / d1 + x22 / d2));
+        let grad_ampl = self.ampl.signum() * std::f64::consts::FRAC_2_PI * sine.asin();
+        vec![grad_bias, grad_weight, grad_ampl]
+    }
+
+    fn rescale(&mut self, scale: f64)
+    {
+        self.ampl *= scale;
+    }
+
+    fn get_parameters(&self) -> Vec<f64>
+    {
+        vec![self.bias, self.weight, self.ampl]
+    }
+
+    fn set_parameters(&mut self, parameters: &[f64])
+    {
+        self.bias = parameters[0];
+        self.weight = parameters[1];
+        self.ampl = parameters[2];
+    }
+
+    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                            training_inputs: &SMatrix<SM>,
+                                                                            training_outputs: &SVector<SV>)
+    {
+        self.weight = fit_input_square(training_inputs).map_or(self.weight, |square| 1. / square);
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+    }
+}
+
 #[cfg(test)]
 mod tests
 {
@@ -1326,6 +1895,30 @@ mod tests
         check_gradient("KernelProd", k1 * k2);
     }
 
+    #[test]
+    fn new_kernels_gradient()
+    {
+        for sign in [1.0, -1.0]
+        {
+            check_gradient("Constant", Constant::new(sign * 0.7));
+            check_gradient("Periodic", Periodic::new(sign * 1.3, sign * 1.7, sign * 0.7));
+            check_gradient("GaussianArd", GaussianArd::new(vec![sign * 1.3, 0.4], sign * 0.7));
+            check_gradient("Matern2Ard", Matern2Ard::new(vec![sign * 1.3, 0.4], sign * 0.7));
+            check_gradient("NeuralNetwork", NeuralNetwork::new(sign * 0.6, sign * 1.3, sign * 0.7));
+        }
+    }
+
+    #[test]
+    fn ard_kernels_match_the_kernels_with_a_single_length_scale()
+    {
+        let x1 = RowDVector::from_vec(vec![0.5, 1.0]);
+        let x2 = RowDVector::from_vec(vec![1.5, -0.3]);
+        let gaussian = Gaussian::new(1.3, 0.7).kernel(&x1, &x2);
+        assert!((GaussianArd::new(vec![1.3, 1.3], 0.7).kernel(&x1, &x2) - gaussian).abs() < 1e-12);
+        let matern = Matern2::new(1.3, 0.7).kernel(&x1, &x2);
+        assert!((Matern2Ard::new(vec![1.3, 1.3], 0.7).kernel(&x1, &x2) - matern).abs() < 1e-12);
+    }
+
     /// A covariance matrix cannot have a negative eigenvalue.
     fn check_covariance<K: Kernel>(name: &str, kernel: K)
     {
@@ -1346,5 +1939,10 @@ mod tests
         check_covariance("Matern2", Matern2::new(1.3, 0.7));
         check_covariance("InverseMultiquadric", InverseMultiquadric::new(0.7));
         check_covariance("RationalQuadratic", RationalQuadratic::new(1.4, 0.7));
+        check_covariance("Constant", Constant::new(0.7));
+        check_covariance("Periodic", Periodic::new(1.3, 1.7, 0.7));
+        check_covariance("GaussianArd", GaussianArd::new(vec![1.3, 0.4], 0.7));
+        check_covariance("Matern2Ard", Matern2Ard::new(vec![1.3, 0.4], 0.7));
+        check_covariance("NeuralNetwork", NeuralNetwork::new(0.6, 1.3, 0.7));
     }
 }
