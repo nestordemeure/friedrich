@@ -37,7 +37,7 @@ pub type VectorSlice<'a> = Matrix<f64, Dyn, U1, ViewStorage<'a, f64, Dyn, U1, U1
 
 /// The Cholesky decomposition of the covariance matrix failed.
 ///
-/// The usual causes are a noise that is too small, or training inputs that are almost identical.
+/// The usual causes are values that are not finite, or a kernel that is not positive definite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CholeskyError;
 
@@ -45,8 +45,7 @@ impl std::fmt::Display for CholeskyError
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
     {
-        write!(f,
-               "Cholesky decomposition failed, consider increasing the noise or setting `cholesky_epsilon` via `GaussianProcessBuilder`")
+        write!(f, "Cholesky decomposition failed, check the inputs and the kernel, or increase the noise")
     }
 }
 
@@ -70,11 +69,12 @@ pub fn make_covariance_matrix<S1: Storage<f64, Dyn, Dyn>, S2: Storage<f64, Dyn, 
 /// Computes the cholesky decomposition of the covariance matrix of some inputs.
 /// Adds a given diagonal noise.
 /// Relies on the fact that only the lower triangular part of the matrix is needed for the decomposition.
+///
+/// If the matrix is numerically singular, a small jitter is added to its diagonal.
 pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(
     inputs: &SMatrix<S>,
     kernel: &K,
-    diagonal_noise: f64,
-    cholesky_epsilon: Option<f64>)
+    diagonal_noise: f64)
     -> Result<Cholesky<f64, Dyn>, CholeskyError>
 {
     // Empty covariance matrix
@@ -93,24 +93,51 @@ pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(
         covmatix[(col_index, col_index)] += diagonal_noise * diagonal_noise;
     }
 
-    let cholesky = match cholesky_epsilon
+    let diagonal = covmatix.diagonal();
+    if let Some(cholesky) = covmatix.clone().cholesky().filter(|c| is_well_conditioned(c, &diagonal))
     {
-        Some(cholesky_epsilon) => Cholesky::new_with_substitute(covmatix, cholesky_epsilon),
-        None => covmatix.cholesky()
-    };
+        return Ok(cholesky);
+    }
 
-    // A substitution can succeed and still produce values that are not finite.
-    cholesky.filter(|c| c.l_dirty().diagonal().iter().all(|d| d.is_finite())).ok_or(CholeskyError)
+    // Adds the smallest jitter that makes the decomposition succeed.
+    let mean = diagonal.mean();
+    for exponent in -12..=-4
+    {
+        let jitter = mean * 10f64.powi(exponent);
+        let mut jittered = covmatix.clone();
+        jittered.set_diagonal(&diagonal.add_scalar(jitter));
+        if let Some(cholesky) = jittered.cholesky().filter(|c| is_well_conditioned(c, &diagonal))
+        {
+            return Ok(cholesky);
+        }
+    }
+
+    Err(CholeskyError)
+}
+
+/// Returns false if a pivot of the decomposition is not finite or is so small that it only contains rounding errors.
+/// `diagonal` is the diagonal of the decomposed matrix.
+fn is_well_conditioned(cholesky: &Cholesky<f64, Dyn>, diagonal: &DVector<f64>) -> bool
+{
+    let tolerance = diagonal.nrows() as f64 * f64::EPSILON;
+    cholesky.l_dirty()
+            .diagonal()
+            .iter()
+            .zip(diagonal.iter())
+            .all(|(l, d)| l.is_finite() && l * l > tolerance * d)
 }
 
 /// Add rows to the covariance matrix by updating its Cholesky decomposition in place.
 /// This is a O(n²*c) operation where n is the number of rows of the covariance matrix and c the number of new rows.
 /// `all_inputs` is a matrix with one row per input, the `nb_new_inputs` last rows are the one we want to add.
+///
+/// Returns false if the update is numerically unstable, the decomposition must then be computed from scratch.
 pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(covmat_cholesky: &mut Cholesky<f64, Dyn>,
                                                                           all_inputs: &SMatrix<S>,
                                                                           nb_new_inputs: usize,
                                                                           kernel: &K,
                                                                           diagonal_noise: f64)
+                                                                          -> bool
 {
     // Extracts the number of old inputs and new inputs from full inputs.
     let nb_old_inputs = all_inputs.nrows() - nb_new_inputs;
@@ -135,6 +162,13 @@ pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(covmat
         // Updates the cholesky decomposition with O(n²) operation.
         *covmat_cholesky = covmat_cholesky.insert_column(col_index, new_column);
     }
+
+    let diagonal = DVector::<f64>::from_iterator(all_inputs.nrows(),
+                                                 all_inputs.row_iter().map(|x| {
+                                                                          kernel.kernel(&x, &x)
+                                                                          + diagonal_noise * diagonal_noise
+                                                                      }));
+    is_well_conditioned(covmat_cholesky, &diagonal)
 }
 
 /// Returns a vector with the gradient of the covariance matrix (which is a matrix) for each kernel parameter.

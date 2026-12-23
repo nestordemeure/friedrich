@@ -65,13 +65,6 @@ pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
     pub kernel: KernelType,
     /// Amplitude of the noise of the data as provided by the user or deduced by the optimizer.
     pub noise: f64,
-    /// During Cholesky decomposition, this epsilon is used in place of the
-    /// diagonal term if and only if the decomposition would otherwise fail.
-    /// This is especially useful for noiseless sampling processes where very
-    /// small covariance can result in numerical errors causing Cholesky to
-    /// fail. See <https://github.com/nestordemeure/friedrich/issues/43> for
-    /// details.
-    pub cholesky_epsilon: Option<f64>,
     /// Data used for fit
     training_inputs: EMatrix,
     training_outputs: EVector,
@@ -145,12 +138,11 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     pub fn new<T: Input>(prior: PriorType,
                          kernel: KernelType,
                          noise: f64,
-                         cholesky_epsilon: Option<f64>,
                          training_inputs: T,
                          training_outputs: T::InVector)
                          -> Self
     {
-        Self::try_new(prior, kernel, noise, cholesky_epsilon, training_inputs, training_outputs)
+        Self::try_new(prior, kernel, noise, training_inputs, training_outputs)
             .unwrap_or_else(|error| panic!("{error}"))
     }
 
@@ -158,7 +150,6 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     pub fn try_new<T: Input>(prior: PriorType,
                              kernel: KernelType,
                              noise: f64,
-                             cholesky_epsilon: Option<f64>,
                              training_inputs: T,
                              training_outputs: T::InVector)
                              -> Result<Self, CholeskyError>
@@ -171,15 +162,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let training_inputs = EMatrix::new(training_inputs);
         let training_outputs = EVector::new(training_outputs - prior.prior(&training_inputs.as_matrix()));
         // computes cholesky decomposition
-        let covmat_cholesky =
-            make_cholesky_cov_matrix(&training_inputs.as_matrix(), &kernel, noise, cholesky_epsilon)?;
-        Ok(GaussianProcess { prior,
-                             kernel,
-                             noise,
-                             cholesky_epsilon,
-                             training_inputs,
-                             training_outputs,
-                             covmat_cholesky })
+        let covmat_cholesky = make_cholesky_cov_matrix(&training_inputs.as_matrix(), &kernel, noise)?;
+        Ok(GaussianProcess { prior, kernel, noise, training_inputs, training_outputs, covmat_cholesky })
     }
 
     /// Adds new samples to the model.
@@ -198,11 +182,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         self.training_outputs.add_rows(&outputs);
         // add new rows to cholesky matrix
         let nb_new_inputs = inputs.nrows();
-        add_rows_cholesky_cov_matrix(&mut self.covmat_cholesky,
-                                     &self.training_inputs.as_matrix(),
-                                     nb_new_inputs,
-                                     &self.kernel,
-                                     self.noise);
+        let is_stable = add_rows_cholesky_cov_matrix(&mut self.covmat_cholesky,
+                                                     &self.training_inputs.as_matrix(),
+                                                     nb_new_inputs,
+                                                     &self.kernel,
+                                                     self.noise);
+        if !is_stable
+        {
+            self.retrain().unwrap_or_else(|error| panic!("{error}"));
+        }
     }
 
     /// Computes the log likelihood of the current model given the training data.
@@ -474,10 +462,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Recomputes the Cholesky decomposition from the current parameters.
     fn retrain(&mut self) -> Result<(), CholeskyError>
     {
-        self.covmat_cholesky = make_cholesky_cov_matrix(&self.training_inputs.as_matrix(),
-                                                        &self.kernel,
-                                                        self.noise,
-                                                        self.cholesky_epsilon)?;
+        self.covmat_cholesky =
+            make_cholesky_cov_matrix(&self.training_inputs.as_matrix(), &self.kernel, self.noise)?;
         Ok(())
     }
 }

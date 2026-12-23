@@ -1,4 +1,7 @@
+use friedrich::SRowVector;
 use friedrich::gaussian_process::GaussianProcess;
+use friedrich::kernel::{Gaussian, Kernel};
+use nalgebra::{Dyn, U1, storage::Storage};
 
 /// Helper: build a simple 1-D GP with known training data.
 fn make_gp() -> GaussianProcess<friedrich::kernel::Gaussian, friedrich::prior::ConstantPrior>
@@ -212,27 +215,110 @@ fn fit_does_not_depend_on_parameter_sign()
 }
 
 #[test]
+fn identical_inputs_without_noise_are_averaged()
+{
+    // The covariance matrix is singular.
+    let gp = GaussianProcess::builder(vec![vec![1.0], vec![1.0]], vec![0.0, 1.0]).set_noise(0.0).train();
+    let prediction: f64 = gp.predict(&vec![1.0]);
+    assert!((prediction - 0.5).abs() < 1e-3, "got {prediction}");
+}
+
+#[test]
 fn try_train_reports_failed_decomposition()
 {
-    // Two identical inputs without noise make the covariance matrix singular.
-    let build = |noise: f64| {
-        GaussianProcess::builder(vec![vec![1.0], vec![1.0]], vec![0.0, 1.0]).set_noise(noise).try_train()
-    };
-    assert!(build(0.0).is_err());
-    assert!(build(0.1).is_ok());
+    let build = |x: f64| GaussianProcess::builder(vec![vec![0.0], vec![x]], vec![0.0, 1.0]).try_train();
+    assert!(build(f64::NAN).is_err());
+    assert!(build(1.0).is_ok());
+}
+
+/// A gaussian kernel that is not defined for large length scales.
+#[derive(Default)]
+struct FragileKernel(Gaussian);
+
+impl Kernel for FragileKernel
+{
+    fn nb_parameters(&self) -> usize
+    {
+        self.0.nb_parameters()
+    }
+
+    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                    x1: &SRowVector<S1>,
+                                                                    x2: &SRowVector<S2>)
+                                                                    -> f64
+    {
+        if self.0.ls > 1.0 { f64::NAN } else { self.0.kernel(x1, x2) }
+    }
+
+    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                      x1: &SRowVector<S1>,
+                                                                      x2: &SRowVector<S2>)
+                                                                      -> Vec<f64>
+    {
+        self.0.gradient(x1, x2)
+    }
+
+    fn get_parameters(&self) -> Vec<f64>
+    {
+        self.0.get_parameters()
+    }
+
+    fn set_parameters(&mut self, parameters: &[f64])
+    {
+        self.0.set_parameters(parameters)
+    }
 }
 
 #[test]
 fn model_stays_usable_after_failed_fit()
 {
-    // Without noise in the data, the fitted noise goes to zero.
-    let inputs: Vec<Vec<f64>> = (0..30).map(|i| vec![i as f64 * 0.1]).collect();
-    let outputs: Vec<f64> = inputs.iter().map(|x| x[0].sin()).collect();
-    let mut gp = GaussianProcess::builder(inputs, outputs).set_noise(1e-3).train();
+    // The best length scale is above the limit of the kernel.
+    let (inputs, outputs) = noisy_sine();
+    let kernel = FragileKernel(Gaussian::new(0.5, 1.0));
+    let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(0.1).train();
 
     let result = gp.try_fit_parameters(false, true, 1000, 0.0, chrono::Duration::seconds(60));
     assert!(result.is_err());
 
+    assert!(gp.kernel.0.ls > 0.5 && gp.kernel.0.ls <= 1.0, "got {}", gp.kernel.0.ls);
     let prediction: f64 = gp.predict(&vec![1.05]);
-    assert!((prediction - 1.05f64.sin()).abs() < 1e-3, "got {prediction}");
+    assert!((prediction - 1.05f64.sin()).abs() < 0.2, "got {prediction}");
+}
+
+/// Adds samples one at a time and refits after each of them.
+fn check_repeated_fits(new_input: impl Fn(usize) -> f64)
+{
+    let f = |x: f64| (1.3 * x).sin();
+    let inputs: Vec<Vec<f64>> = (0..5).map(|i| vec![i as f64 * 0.8]).collect();
+    let outputs: Vec<f64> = inputs.iter().map(|x| f(x[0])).collect();
+    let mut gp = GaussianProcess::builder(inputs, outputs).train();
+
+    for i in 0..20
+    {
+        let x = new_input(i);
+        gp.add_samples(&vec![vec![x]], &vec![f(x)]);
+        let (mean, variance): (f64, f64) = gp.predict_mean_variance(&vec![1.7]);
+        assert!(mean.is_finite() && variance.is_finite(), "add_samples {i}: {mean} {variance}");
+
+        gp.fit_parameters(true, true, 100, 0.05, chrono::Duration::seconds(60));
+        let (mean, variance): (f64, f64) = gp.predict_mean_variance(&vec![1.7]);
+        assert!(mean.is_finite() && variance.is_finite(), "fit_parameters {i}: {mean} {variance}");
+    }
+
+    let prediction: f64 = gp.predict(&vec![1.7]);
+    assert!((prediction - f(1.7)).abs() < 0.05, "expected ≈ {}, got {prediction}", f(1.7));
+}
+
+/// See <https://github.com/nestordemeure/friedrich/issues/52>.
+#[test]
+fn repeated_fits_stay_finite()
+{
+    check_repeated_fits(|i| (i as f64 * 0.618).fract() * 4.0);
+}
+
+/// See <https://github.com/nestordemeure/friedrich/issues/52>.
+#[test]
+fn repeated_fits_stay_finite_with_identical_inputs()
+{
+    check_repeated_fits(|_| 1.0);
 }
