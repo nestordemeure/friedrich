@@ -699,3 +699,40 @@ fn a_fit_with_sample_noises_improves_the_likelihood()
     };
     assert!(error(&known) < 0.02 && error(&known) < error(&unknown), "{} {}", error(&known), error(&unknown));
 }
+
+#[test]
+fn sample_at_supports_certain_predictions()
+{
+    // Without a constant term, the output is known to be zero at zero.
+    let gp =
+        GaussianProcess::builder(vec![vec![1.0]], vec![1.0]).set_kernel(friedrich::kernel::Linear::new(0.0))
+                                                            .set_noise(0.1)
+                                                            .train();
+    let sample: f64 = gp.sample_at(&vec![0.0]).sample(&mut rand::rng());
+    assert_eq!(sample, 0.0);
+    let samples: Vec<f64> = gp.sample_at(&vec![vec![0.0], vec![1.0]]).sample(&mut rand::rng());
+    assert!(samples[0].abs() < 1e-5 && samples[1].is_finite(), "got {samples:?}");
+}
+
+#[test]
+fn empty_batches_are_supported()
+{
+    let mut gp = make_gp();
+    let empty: Vec<Vec<f64>> = vec![];
+    let expected: f64 = gp.predict(&vec![1.5]);
+    gp.add_samples(&empty, &vec![]);
+    gp.add_noisy_samples(&empty, &vec![], &[]);
+    assert_eq!(gp.predict(&vec![1.5]), expected);
+
+    assert!(gp.predict(&empty).is_empty());
+    assert!(gp.predict_variance(&empty).is_empty());
+    assert_eq!(gp.predict_covariance(&empty).shape(), (0, 0));
+    assert!(gp.sample_at(&empty).sample(&mut rand::rng()).is_empty());
+}
+
+#[test]
+#[should_panic(expected = "at least one sample")]
+fn training_without_samples_is_rejected()
+{
+    GaussianProcess::default(Vec::<Vec<f64>>::new(), vec![]);
+}

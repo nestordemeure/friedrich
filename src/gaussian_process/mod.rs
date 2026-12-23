@@ -199,6 +199,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         assert!(noise >= 0.,
                 "The noise parameter should be non-negative but we tried to set it to {}",
                 noise);
+        assert_ne!(training_inputs.nrows(), 0, "The training requires at least one sample.");
         assert_eq!(training_inputs.nrows(), training_outputs.nrows());
         // converts training data into extendable matrix
         let training_inputs = EMatrix::new(training_inputs);
@@ -329,7 +330,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                      outputs: &T::InVector)
                                      -> Result<(), CholeskyError>
     {
-        self.add_samples_with_sample_noises(T::to_dmatrix(inputs), T::to_dvector(outputs), None)
+        self.add_samples_with_sample_noises(self.convert_inputs(inputs), T::to_dvector(outputs), None)
     }
 
     /// Adds new samples with a known noise to the model.
@@ -360,7 +361,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                            sample_noises: &[f64])
                                            -> Result<(), CholeskyError>
     {
-        let inputs = T::to_dmatrix(inputs);
+        let inputs = self.convert_inputs(inputs);
         let sample_noises = check_sample_noises(sample_noises, inputs.nrows());
         self.add_samples_with_sample_noises(inputs, T::to_dvector(outputs), Some(sample_noises))
     }
@@ -373,7 +374,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                       -> Result<(), CholeskyError>
     {
         assert_eq!(inputs.nrows(), outputs.nrows());
-        assert_eq!(inputs.ncols(), self.training_inputs.as_matrix().ncols());
+        if inputs.nrows() == 0
+        {
+            return Ok(());
+        }
         // grows the training matrix
         let nb_old_inputs = self.training_inputs.as_matrix().nrows();
         let outputs = outputs - self.prior.prior(&inputs);
@@ -454,13 +458,28 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             .expect("The covariance matrix is singular.")
     }
 
+    /// Converts inputs and checks their number of columns.
+    fn convert_inputs<T: Input>(&self, inputs: &T) -> DMatrix<f64>
+    {
+        let nb_columns = self.training_inputs.as_matrix().ncols();
+        let inputs = T::to_dmatrix(inputs);
+        if inputs.nrows() == 0
+        {
+            // The number of columns is unknown for some of the empty types.
+            return DMatrix::zeros(0, nb_columns);
+        }
+        assert_eq!(inputs.ncols(),
+                   nb_columns,
+                   "The inputs should have as many columns as the training inputs.");
+        inputs
+    }
+
     /// Makes a prediction (the mean of the gaussian process) for each row of the input.
     pub fn predict<T: Input>(&self, inputs: &T) -> T::OutVector
     {
         // formula : prior + cov(input,train)*cov(train,train)^-1 * output
 
-        let inputs = T::to_dmatrix(inputs);
-        assert_eq!(inputs.ncols(), self.training_inputs.as_matrix().ncols());
+        let inputs = self.convert_inputs(inputs);
 
         let cov_train_inputs =
             make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
@@ -476,8 +495,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         // formula, diagonal of : cov(input,input) - cov(input,train)*cov(train,train)^-1*cov(train,input)
 
-        let inputs = T::to_dmatrix(inputs);
-        assert_eq!(inputs.ncols(), self.training_inputs.as_matrix().ncols());
+        let inputs = self.convert_inputs(inputs);
 
         // compute the covariances
         let cov_train_inputs =
@@ -521,8 +539,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// ```
     pub fn predict_mean_variance<T: Input>(&self, inputs: &T) -> (T::OutVector, T::OutVector)
     {
-        let inputs = T::to_dmatrix(inputs);
-        assert_eq!(inputs.ncols(), self.training_inputs.as_matrix().ncols());
+        let inputs = self.convert_inputs(inputs);
 
         let cov_train_inputs =
             make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
@@ -540,8 +557,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         // formula : cov(input,input) - cov(input,train)*cov(train,train)^-1*cov(train,input)
 
-        let inputs = T::to_dmatrix(inputs);
-        assert_eq!(inputs.ncols(), self.training_inputs.as_matrix().ncols());
+        let inputs = self.convert_inputs(inputs);
 
         // compute the covariances
         let cov_train_inputs =
@@ -575,8 +591,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// ```
     pub fn sample_at<T: Input>(&self, inputs: &T) -> MultivariateNormal<T>
     {
-        let inputs = T::to_dmatrix(inputs);
-        assert_eq!(inputs.ncols(), self.training_inputs.as_matrix().ncols());
+        let inputs = self.convert_inputs(inputs);
 
         let cov_train_inputs =
             make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);

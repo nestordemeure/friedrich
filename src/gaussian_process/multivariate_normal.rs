@@ -66,9 +66,17 @@ impl<T: Input> MultivariateNormal<T>
                                  variances: &DVector<f64>)
                                  -> Self
     {
-        let cholesky_covariance =
+        // The Cholesky decomposition does not support a matrix full of zeros, which is its own decomposition.
+        let is_certain = covariance.iter().all(|&c| c == 0.);
+        let cholesky_covariance = if is_certain
+        {
+            covariance
+        }
+        else
+        {
             make_cholesky(covariance, variances).expect("MultivariateNormal: Cholesky decomposition failed!")
-                                                .unpack();
+                                                .unpack()
+        };
         MultivariateNormal { mean, cholesky_covariance, input_type: PhantomData }
     }
 

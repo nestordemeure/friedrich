@@ -127,8 +127,7 @@ impl Input for Vec<Vec<f64>>
     fn to_dmatrix(m: &Self) -> DMatrix<f64>
     {
         let nb_rows = m.len();
-        assert_ne!(nb_rows, 0);
-        let nb_cols = m[0].len();
+        let nb_cols = m.first().map_or(0, |row| row.len());
         assert!(m.iter().all(|row| row.len() == nb_cols), "All the rows should have the same length.");
         DMatrix::from_fn(nb_rows, nb_cols, |r, c| m[r][c])
     }
@@ -162,7 +161,6 @@ impl<D: Data<Elem = f64>> Input for ArrayBase<D, Ix2>
     /// Converts an input matrix to a DMatrix.
     fn to_dmatrix(m: &Self) -> DMatrix<f64>
     {
-        assert_ne!(m.nrows(), 0);
         // Use `.t()` to get from row-major to col-major.
         DMatrix::from_iterator(m.nrows(), m.ncols(), m.t().iter().cloned())
     }

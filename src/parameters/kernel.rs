@@ -154,12 +154,19 @@ fn fit_amplitude_var<S: Storage<f64, Dyn, U1>>(training_outputs: &SVector<S>) ->
     Some(training_outputs.variance()).filter(|&v| v > 0.)
 }
 
+/// Limits a squared distance, as an infinity would give a NaN once multiplied by a similarity of zero.
+fn limit_distance_squared(distance_squared: f64) -> f64
+{
+    // Keeps the NaN produced by illegal inputs, `min` would remove them.
+    if distance_squared > 1e200 { 1e200 } else { distance_squared }
+}
+
 /// Computes the squared distance between two row vectors.
 fn distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(x1: &SRowVector<S1>,
                                                                           x2: &SRowVector<S2>)
                                                                           -> f64
 {
-    if x1.len() < 8
+    let distance_squared = if x1.len() < 8
     {
         // Faster for short vectors as it does not allocate.
         x1.iter().zip(x2.iter()).map(|(a, b)| (a - b) * (a - b)).sum()
@@ -167,7 +174,8 @@ fn distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(x1: &S
     else
     {
         (x1 - x2).norm_squared()
-    }
+    };
+    limit_distance_squared(distance_squared)
 }
 
 /// Mean of the squared outputs, a guess of the amplitude for the kernels that also model the mean of the data.
@@ -205,11 +213,12 @@ fn scaled_distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>
                                                                                  ls: &[f64])
                                                                                  -> f64
 {
-    x1.iter()
-      .zip(x2.iter())
-      .zip(ls.iter().copied().chain(std::iter::repeat(1.)))
-      .map(|((a, b), l)| ((a - b) / l).powi(2))
-      .sum()
+    let distance_squared = x1.iter()
+                             .zip(x2.iter())
+                             .zip(ls.iter().copied().chain(std::iter::repeat(1.)))
+                             .map(|((a, b), l)| ((a - b) / l).powi(2))
+                             .sum();
+    limit_distance_squared(distance_squared)
 }
 
 //---------------------------------------------------------------------------------------
@@ -1768,7 +1777,7 @@ impl Kernel for GaussianArd
         x1.iter()
           .zip(x2.iter())
           .zip(&self.ls)
-          .map(|((a, b), l)| factor * (a - b).powi(2) / l.powi(3))
+          .map(|((a, b), l)| factor * (a - b) * (a - b) / l.powi(3))
           .chain([grad_ampl])
           .collect()
     }
@@ -1878,7 +1887,7 @@ impl Kernel for Matern2Ard
         x1.iter()
           .zip(x2.iter())
           .zip(&self.ls)
-          .map(|((a, b), l)| factor * (a - b).powi(2) / l.powi(3))
+          .map(|((a, b), l)| factor * (a - b) * (a - b) / l.powi(3))
           .chain([grad_ampl])
           .collect()
     }
@@ -2286,6 +2295,33 @@ mod tests
         let x2 = RowDVector::from_vec(vec![1.5, -0.3]);
         let expected = RationalQuadratic::new(0.5, 1.3, 0.7).kernel(&x1, &x2);
         assert!((InverseMultiquadric::new(1.3, 0.7).kernel(&x1, &x2) - expected).abs() < 1e-12);
+    }
+
+    fn check_large_distances<K: Kernel>(name: &str, kernel: K)
+    {
+        for distance in [1e80, 1e160, 1e300]
+        {
+            let x1 = RowDVector::from_vec(vec![0.0, 0.0]);
+            let x2 = RowDVector::from_vec(vec![distance, 0.0]);
+            let value = kernel.kernel(&x1, &x2);
+            assert!((0.0..1e-3).contains(&value), "{name}: {value} at distance {distance}");
+            let gradient = kernel.gradient(&x1, &x2);
+            assert!(gradient.iter().all(|g| g.is_finite()),
+                    "{name}: gradient {gradient:?} at distance {distance}");
+        }
+    }
+
+    #[test]
+    fn kernels_support_large_distances()
+    {
+        check_large_distances("SquaredExp", SquaredExp::new(1.3, 0.7));
+        check_large_distances("Exponential", Exponential::new(1.3, 0.7));
+        check_large_distances("Matern1", Matern1::new(1.3, 0.7));
+        check_large_distances("Matern2", Matern2::new(1.3, 0.7));
+        check_large_distances("InverseMultiquadric", InverseMultiquadric::new(1.3, 0.7));
+        check_large_distances("RationalQuadratic", RationalQuadratic::new(1.4, 0.7, 0.8));
+        check_large_distances("GaussianArd", GaussianArd::new(vec![1.3, 0.4], 0.7));
+        check_large_distances("Matern2Ard", Matern2Ard::new(vec![1.3, 0.4], 0.7));
     }
 
     /// A covariance matrix cannot have a negative eigenvalue.
