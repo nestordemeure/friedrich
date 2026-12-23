@@ -195,7 +195,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Given two models, the one with the highest score would be the one with the highest probability of producing the data.
     pub fn likelihood(&self) -> f64
     {
-        // formula : -1/2 (transpose(output)*cov(train,train)^-1*output + trace(log|cov(train,train)|) + size(train)*log(2*pi))
+        // formula : -1/2 (transpose(output)*cov(train,train)^-1*output + log|cov(train,train)| + size(train)*log(2*pi))
 
         // How well do we fit the training data?
         let output = self.training_outputs.as_vector();
@@ -204,13 +204,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let data_fit: f64 = ol.norm_squared();
 
         // penalizes complex models
-        // recomputing kernels seems easier than extracting and squaring the diagonal of the cholesky matrix
-        let complexity_penalty: f64 = self.training_inputs
-                                          .as_matrix()
-                                          .row_iter()
-                                          .map(|r| self.kernel.kernel(&r, &r) + self.noise * self.noise)
-                                          .map(|c| c.abs().ln())
-                                          .sum();
+        // log|cov(train,train)| = 2 * sum(log(diagonal(l)))
+        let complexity_penalty: f64 =
+            2. * self.covmat_cholesky.l_dirty().diagonal().iter().map(|d| d.ln()).sum::<f64>();
 
         // rescales the output to make it independent of the number of samples
         let n = self.training_inputs.as_matrix().nrows();

@@ -133,3 +133,80 @@ fn matern2_fit_recovers_sine()
     assert!((prediction - expected).abs() < 0.05, "expected ≈ {expected}, got {prediction}");
     assert!(gp.kernel.ls < 100.0, "the length scale diverged: {}", gp.kernel.ls);
 }
+
+/// Helper: a sine with a small perturbation.
+fn noisy_sine() -> (Vec<Vec<f64>>, Vec<f64>)
+{
+    let inputs: Vec<Vec<f64>> = (0..40).map(|i| vec![i as f64 * 0.25]).collect();
+    let outputs = inputs.iter()
+                        .enumerate()
+                        .map(|(i, x)| x[0].sin() + 0.1 * ((i * 37 % 41) as f64 / 20.0 - 1.0))
+                        .collect();
+    (inputs, outputs)
+}
+
+#[test]
+fn likelihood_matches_multivariate_normal_density()
+{
+    // With a zero mean, K = [[1.25, e], [e, 1.25]] where e = exp(-1/2).
+    let gp = GaussianProcess::builder(vec![vec![0.0], vec![1.0]], vec![1.0, -0.5])
+        .set_kernel(friedrich::kernel::Gaussian::new(1.0, 1.0))
+        .set_noise(0.5)
+        .train();
+
+    let (d, e) = (1.25f64, (-0.5f64).exp());
+    let determinant = d * d - e * e;
+    let data_fit = (d * (1.0 + 0.25) - 2.0 * e * (1.0 * -0.5)) / determinant;
+    let expected = -0.5 * (data_fit + determinant.ln() + 2.0 * (2.0 * std::f64::consts::PI).ln());
+    assert!((gp.likelihood() - expected).abs() < 1e-10, "expected {expected}, got {}", gp.likelihood());
+}
+
+#[test]
+fn fit_improves_likelihood_of_non_scalable_kernel()
+{
+    for noise in [0.1, 1.0]
+    {
+        let (inputs, outputs) = noisy_sine();
+        let kernel = friedrich::kernel::RationalQuadratic::new(1.0, 1.0);
+        let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(noise).train();
+
+        let before = gp.likelihood();
+        gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+        assert!(gp.likelihood() > before, "noise {noise}: from {before} to {}", gp.likelihood());
+        assert!(gp.noise > 0.02 && gp.noise < 0.2, "noise {noise} was fitted to {}", gp.noise);
+    }
+}
+
+#[test]
+fn one_step_fit_uses_optimal_scale()
+{
+    // The kernel is constant and stays constant, so one step only changes the scale.
+    let (inputs, outputs) = noisy_sine();
+    let build = |ampl: f64, noise: f64| {
+        let kernel = friedrich::kernel::Gaussian::new(1e6, ampl);
+        GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(kernel).set_noise(noise).train()
+    };
+    let mut gp = build(1.0, 3.0);
+    gp.fit_parameters(false, true, 1, 0.0, chrono::Duration::seconds(60));
+
+    // The amplitude step is 10% at most, thus rescaling again must not help much.
+    for factor in [0.5f64, 2.0]
+    {
+        let rescaled = build(gp.kernel.ampl * factor, gp.noise * factor.sqrt());
+        assert!(gp.likelihood() > rescaled.likelihood(), "a factor of {factor} improves the likelihood");
+    }
+}
+
+#[test]
+fn fit_does_not_depend_on_parameter_sign()
+{
+    let fit = |ls: f64| {
+        let (inputs, outputs) = noisy_sine();
+        let kernel = friedrich::kernel::Gaussian::new(ls, 1.0);
+        let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(0.1).train();
+        gp.fit_parameters(false, true, 50, 0.001, chrono::Duration::seconds(60));
+        gp.kernel.ls
+    };
+    let (positive, negative) = (fit(0.5), fit(-0.5));
+    assert!((positive + negative).abs() < 1e-9, "{positive} and {negative} should be opposite");
+}

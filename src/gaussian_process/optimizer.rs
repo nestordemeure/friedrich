@@ -86,6 +86,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                          .iter()
                                          .map(|&p| if p == 0. { epsilon } else { p }) // Insures no parameter is 0 (which would block the algorithm).
                                          .collect();
+        let noise_index = parameters.len();
         parameters.push(self.noise.ln()); // Adds noise in log-space.
         let mut mean_grad = vec![0.; parameters.len()];
         let mut var_grad = vec![0.; parameters.len()];
@@ -109,7 +110,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                 let bias_corrected_variance = var_grad[p] / (1. - beta2.powi(i as i32));
                 let delta = learning_rate * bias_corrected_mean / (bias_corrected_variance.sqrt() + epsilon);
                 had_significant_progress |= delta.abs() > convergence_fraction;
-                parameters[p] *= 1. + delta;
+                // The noise is in log-space, where a constant step is already relative.
+                let magnitude = if p == noise_index { 1. } else { parameters[p].abs() };
+                parameters[p] += delta * magnitude;
             }
 
             // Sets parameters.
@@ -236,13 +239,14 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                 let bias_corrected_variance = var_grad[p] / (1. - beta2.powi(i as i32));
                 let delta = learning_rate * bias_corrected_mean / (bias_corrected_variance.sqrt() + epsilon);
                 had_significant_progress |= delta.abs() > convergence_fraction;
-                parameters[p] *= 1. + delta;
+                // Steps are relative to the magnitude of the parameter.
+                parameters[p] += delta * parameters[p].abs();
             }
 
             // Set parameters.
             self.kernel.set_parameters(&parameters);
             self.kernel.rescale(scale);
-            self.noise *= scale;
+            self.noise *= scale.sqrt(); // The scale applies to the variance, the noise is a standard deviation.
             parameters = self.kernel.get_parameters(); // Get parameters back as they have been rescaled.
 
             // Fits model.

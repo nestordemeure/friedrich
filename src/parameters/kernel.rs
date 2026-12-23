@@ -1127,13 +1127,8 @@ impl Kernel for RationalQuadratic
         let l = self.ls.abs();
         // Compute gradient.
         let distance_squared = (x1 - x2).norm_squared();
-        let grad_alpha =
-            ((distance_squared + 2. * l.powi(2) * self.alpha) / (l.powi(2) * self.alpha)).powf(-self.alpha)
-            * (2f64.powf(self.alpha)
-               * (1.
-                  - ((distance_squared + 2. * l.powi(2) * self.alpha) / (2. * l.powi(2) * self.alpha)).ln())
-               - (l.powi(2) * 2f64.powf(self.alpha + 1.) * self.alpha)
-                 / (distance_squared + 2. * l.powi(2) * self.alpha));
+        let x = distance_squared / (2. * l.powi(2) * self.alpha);
+        let grad_alpha = (1. + x).powf(-self.alpha) * (x / (1. + x) - x.ln_1p());
         let grad_ls = distance_squared
                       * (distance_squared / (2. * self.alpha * l * l) + 1.).powf(-self.alpha - 1.)
                       / self.ls.powi(3);
@@ -1249,6 +1244,7 @@ mod tests
     {
         check_gradient("RationalQuadratic", RationalQuadratic::new(1.4, 0.7));
         check_gradient("RationalQuadratic", RationalQuadratic::new(1.4, -0.7));
+        check_gradient("RationalQuadratic", RationalQuadratic::new(2000.0, 0.7));
     }
 
     #[test]
