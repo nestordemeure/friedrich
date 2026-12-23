@@ -636,7 +636,7 @@ impl Kernel for Linear
                                                                     x2: &SRowVector<S2>)
                                                                     -> f64
     {
-        x1.dot(x2) + self.c
+        x1.dot(x2) + self.c.abs()
     }
 
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -644,7 +644,7 @@ impl Kernel for Linear
                                                                       _x2: &SRowVector<S2>)
                                                                       -> Vec<f64>
     {
-        let grad_c = 1.;
+        let grad_c = self.c.signum();
         vec![grad_c]
     }
 
@@ -720,7 +720,7 @@ impl Kernel for Polynomial
                                                                     x2: &SRowVector<S2>)
                                                                     -> f64
     {
-        (self.alpha * x1.dot(x2) + self.c).powf(self.d)
+        (self.alpha.abs() * x1.dot(x2) + self.c.abs()).powf(self.d)
     }
 
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -729,10 +729,11 @@ impl Kernel for Polynomial
                                                                       -> Vec<f64>
     {
         let x = x1.dot(x2);
-        let inner_term = self.alpha * x + self.c;
+        let inner_term = self.alpha.abs() * x + self.c.abs();
 
-        let grad_c = self.d * inner_term.powf(self.d - 1.);
-        let grad_alpha = x * grad_c;
+        let grad_inner = self.d * inner_term.powf(self.d - 1.);
+        let grad_c = self.c.signum() * grad_inner;
+        let grad_alpha = self.alpha.signum() * x * grad_inner;
 
         vec![grad_alpha, grad_c]
     }
@@ -1433,9 +1434,9 @@ impl Kernel for RationalQuadratic
                                                                     x2: &SRowVector<S2>)
                                                                     -> f64
     {
+        let alpha = self.alpha.abs();
         let distance_squared = distance_squared(x1, x2);
-        self.ampl.abs()
-        * (1f64 + distance_squared / (2f64 * self.alpha * self.ls * self.ls)).powf(-self.alpha)
+        self.ampl.abs() * (1f64 + distance_squared / (2f64 * alpha * self.ls * self.ls)).powf(-alpha)
     }
 
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -1444,14 +1445,14 @@ impl Kernel for RationalQuadratic
                                                                       -> Vec<f64>
     {
         // Sanitize parameters.
-        let l = self.ls.abs();
+        let alpha = self.alpha.abs();
         // Compute gradient.
         let distance_squared = distance_squared(x1, x2);
-        let x = distance_squared / (2. * l.powi(2) * self.alpha);
+        let x = distance_squared / (2. * self.ls.powi(2) * alpha);
         let log_term = x.ln_1p();
-        let power = (-self.alpha * log_term).exp();
+        let power = (-alpha * log_term).exp();
         let kernel = self.ampl.abs() * power;
-        let grad_alpha = kernel * (x / (1. + x) - log_term);
+        let grad_alpha = self.alpha.signum() * kernel * (x / (1. + x) - log_term);
         let grad_ls = kernel * distance_squared / ((1. + x) * self.ls.powi(3));
         let grad_ampl = self.ampl.signum() * power;
         vec![grad_alpha, grad_ls, grad_ampl]
@@ -2176,12 +2177,14 @@ mod tests
     fn linear_gradient()
     {
         check_gradient("Linear", Linear::new(0.7));
+        check_gradient("Linear", Linear::new(-0.7));
     }
 
     #[test]
     fn polynomial_gradient()
     {
         check_gradient("Polynomial", Polynomial::new(0.8, 0.6, 1.7));
+        check_gradient("Polynomial", Polynomial::new(-0.8, -0.6, 1.7));
     }
 
     #[test]
@@ -2237,7 +2240,7 @@ mod tests
     fn rational_quadratic_gradient()
     {
         check_gradient("RationalQuadratic", RationalQuadratic::new(1.4, 0.7, 0.8));
-        check_gradient("RationalQuadratic", RationalQuadratic::new(1.4, -0.7, -0.8));
+        check_gradient("RationalQuadratic", RationalQuadratic::new(-1.4, -0.7, -0.8));
         check_gradient("RationalQuadratic", RationalQuadratic::new(2000.0, 0.7, 0.8));
     }
 
@@ -2301,21 +2304,25 @@ mod tests
     #[test]
     fn kernels_are_valid_covariances()
     {
-        check_covariance("Linear", Linear::new(0.7));
-        check_covariance("Polynomial", Polynomial::new(0.8, 0.6, 3.0));
-        check_covariance("SquaredExp", SquaredExp::new(1.3, 0.7));
-        check_covariance("Exponential", Exponential::new(1.3, 0.7));
-        check_covariance("Matern1", Matern1::new(1.3, 0.7));
-        check_covariance("Matern2", Matern2::new(1.3, 0.7));
-        check_covariance("InverseMultiquadric", InverseMultiquadric::new(1.3, 0.7));
-        check_covariance("RationalQuadratic", RationalQuadratic::new(1.4, 0.7, 0.8));
-        check_covariance("Constant", Constant::new(0.7));
-        check_covariance("Periodic", Periodic::new(1.3, 1.7, 0.7));
-        check_covariance("GaussianArd", GaussianArd::new(vec![1.3, 0.4], 0.7));
-        check_covariance("Matern2Ard", Matern2Ard::new(vec![1.3, 0.4], 0.7));
-        check_covariance("Hamming", OnColumns::new(vec![2, 3], Hamming::new(1.3, 0.7)));
-        check_covariance("OnColumns", OnColumns::new(vec![1], Matern2::new(1.3, 0.7)));
-        check_covariance("NeuralNetwork", NeuralNetwork::new(0.6, 1.3, 0.7));
+        // The optimizer and the users can set negative parameters.
+        for sign in [1.0, -1.0]
+        {
+            check_covariance("Linear", Linear::new(sign * 0.7));
+            check_covariance("Polynomial", Polynomial::new(sign * 0.8, sign * 0.6, 3.0));
+            check_covariance("SquaredExp", SquaredExp::new(sign * 1.3, sign * 0.7));
+            check_covariance("Exponential", Exponential::new(sign * 1.3, sign * 0.7));
+            check_covariance("Matern1", Matern1::new(sign * 1.3, sign * 0.7));
+            check_covariance("Matern2", Matern2::new(sign * 1.3, sign * 0.7));
+            check_covariance("InverseMultiquadric", InverseMultiquadric::new(sign * 1.3, sign * 0.7));
+            check_covariance("RationalQuadratic", RationalQuadratic::new(sign * 1.4, sign * 0.7, sign * 0.8));
+            check_covariance("Constant", Constant::new(sign * 0.7));
+            check_covariance("Periodic", Periodic::new(sign * 1.3, sign * 1.7, sign * 0.7));
+            check_covariance("GaussianArd", GaussianArd::new(vec![sign * 1.3, sign * 0.4], sign * 0.7));
+            check_covariance("Matern2Ard", Matern2Ard::new(vec![sign * 1.3, sign * 0.4], sign * 0.7));
+            check_covariance("Hamming", OnColumns::new(vec![2, 3], Hamming::new(sign * 1.3, sign * 0.7)));
+            check_covariance("OnColumns", OnColumns::new(vec![1], Matern2::new(sign * 1.3, sign * 0.7)));
+            check_covariance("NeuralNetwork", NeuralNetwork::new(sign * 0.6, sign * 1.3, sign * 0.7));
+        }
     }
 
     #[test]
