@@ -170,8 +170,9 @@ fn fit_improves_likelihood_of_non_scalable_kernel()
     for noise in [0.1, 1.0]
     {
         let (inputs, outputs) = noisy_sine();
-        let kernel = friedrich::kernel::RationalQuadratic::new(1.0, 1.0);
-        let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(noise).train();
+        let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(TestKernel::default())
+                                                              .set_noise(noise)
+                                                              .train();
 
         let before = gp.likelihood();
         gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
@@ -231,15 +232,26 @@ fn try_train_reports_failed_decomposition()
     assert!(build(1.0).is_ok());
 }
 
-/// A gaussian kernel that is not defined for large length scales.
-#[derive(Default)]
-struct FragileKernel(Gaussian);
+/// A gaussian kernel that cannot be rescaled and is not defined above a maximum length scale.
+struct TestKernel
+{
+    gaussian: Gaussian,
+    max_ls: f64
+}
 
-impl Kernel for FragileKernel
+impl Default for TestKernel
+{
+    fn default() -> Self
+    {
+        TestKernel { gaussian: Gaussian::default(), max_ls: f64::INFINITY }
+    }
+}
+
+impl Kernel for TestKernel
 {
     fn nb_parameters(&self) -> usize
     {
-        self.0.nb_parameters()
+        self.gaussian.nb_parameters()
     }
 
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -247,7 +259,7 @@ impl Kernel for FragileKernel
                                                                     x2: &SRowVector<S2>)
                                                                     -> f64
     {
-        if self.0.ls > 1.0 { f64::NAN } else { self.0.kernel(x1, x2) }
+        if self.gaussian.ls > self.max_ls { f64::NAN } else { self.gaussian.kernel(x1, x2) }
     }
 
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -255,17 +267,17 @@ impl Kernel for FragileKernel
                                                                       x2: &SRowVector<S2>)
                                                                       -> Vec<f64>
     {
-        self.0.gradient(x1, x2)
+        self.gaussian.gradient(x1, x2)
     }
 
     fn get_parameters(&self) -> Vec<f64>
     {
-        self.0.get_parameters()
+        self.gaussian.get_parameters()
     }
 
     fn set_parameters(&mut self, parameters: &[f64])
     {
-        self.0.set_parameters(parameters)
+        self.gaussian.set_parameters(parameters)
     }
 }
 
@@ -274,13 +286,13 @@ fn model_stays_usable_after_failed_fit()
 {
     // The best length scale is above the limit of the kernel.
     let (inputs, outputs) = noisy_sine();
-    let kernel = FragileKernel(Gaussian::new(0.5, 1.0));
+    let kernel = TestKernel { gaussian: Gaussian::new(0.5, 1.0), max_ls: 1.0 };
     let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(0.1).train();
 
     let result = gp.try_fit_parameters(false, true, 1000, 0.0, chrono::Duration::seconds(60));
     assert!(result.is_err());
 
-    assert!(gp.kernel.0.ls > 0.5 && gp.kernel.0.ls <= 1.0, "got {}", gp.kernel.0.ls);
+    assert!(gp.kernel.gaussian.ls > 0.5 && gp.kernel.gaussian.ls <= 1.0, "got {}", gp.kernel.gaussian.ls);
     let prediction: f64 = gp.predict(&vec![1.05]);
     assert!((prediction - 1.05f64.sin()).abs() < 0.2, "got {prediction}");
 }
@@ -449,7 +461,7 @@ fn periodic_kernel_extrapolates()
 #[test]
 fn fits_do_not_depend_on_the_scale_of_the_data()
 {
-    use friedrich::kernel::{Constant, KernelArith, Matern2, RationalQuadratic};
+    use friedrich::kernel::{KernelArith, Matern2, RationalQuadratic};
     let error = |scale_x: f64, scale_y: f64, use_product: bool| -> f64 {
         let (inputs, outputs) = noisy_sine();
         let inputs: Vec<Vec<f64>> = inputs.iter().map(|x| vec![scale_x * x[0]]).collect();
@@ -463,8 +475,7 @@ fn fits_do_not_depend_on_the_scale_of_the_data()
         }
         else
         {
-            let kernel = KernelArith(Constant::default()) * KernelArith(RationalQuadratic::default());
-            builder.set_kernel(kernel).train().predict(&point)
+            builder.set_kernel(RationalQuadratic::default()).train().predict(&point)
         };
         (prediction / scale_y - 1.1f64.sin()).abs()
     };

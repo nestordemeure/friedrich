@@ -40,30 +40,40 @@ impl AutoDiffKernel<2> for AutoMatern2
     }
 }
 
-/// Has no amplitude, and a parameter as an exponent.
+/// Has a parameter as an exponent.
 #[derive(Default)]
 struct AutoRationalQuadratic(RationalQuadratic);
 
-impl AutoDiffKernel<2> for AutoRationalQuadratic
+impl AutoDiffKernel<3> for AutoRationalQuadratic
 {
     fn evaluate<D: DualNum<Primitive = f64>, S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
                                                                                                    x1: &SRowVector<S1>,
                                                                                                    x2: &SRowVector<S2>,
-                                                                                                   [alpha, ls]: [D; 2])
+                                                                                                   [alpha, ls, ampl]: [D; 3])
                                                                                                    -> D
     {
         let x = (alpha.clone() * ls.clone() * ls * 2.).recip() * (x1 - x2).norm_squared();
-        (x + 1.).powd(-alpha)
+        ampl.abs() * (x + 1.).powd(-alpha)
     }
 
-    fn get_parameters(&self) -> [f64; 2]
+    fn get_parameters(&self) -> [f64; 3]
     {
-        [self.0.alpha, self.0.ls]
+        [self.0.alpha, self.0.ls, self.0.ampl]
     }
 
-    fn set_parameters(&mut self, [alpha, ls]: [f64; 2])
+    fn set_parameters(&mut self, [alpha, ls, ampl]: [f64; 3])
     {
-        self.0 = RationalQuadratic::new(alpha, ls);
+        self.0 = RationalQuadratic::new(alpha, ls, ampl);
+    }
+
+    fn is_scalable(&self) -> bool
+    {
+        true
+    }
+
+    fn rescale(&mut self, scale: f64)
+    {
+        self.0.rescale(scale)
     }
 }
 
@@ -115,15 +125,15 @@ fn matern2_matches_manual_gradient()
 #[test]
 fn rational_quadratic_matches_manual_gradient()
 {
-    check_same(RationalQuadratic::new(1.4, 0.7),
-               AutoDiff(AutoRationalQuadratic(RationalQuadratic::new(1.4, 0.7))));
+    check_same(RationalQuadratic::new(1.4, 0.7, 0.8),
+               AutoDiff(AutoRationalQuadratic(RationalQuadratic::new(1.4, 0.7, 0.8))));
 }
 
 #[test]
 fn can_be_combined_with_other_kernels()
 {
     let matern = Matern2::new(1.3, 0.7);
-    let quadratic = RationalQuadratic::new(1.4, 0.7);
+    let quadratic = RationalQuadratic::new(1.4, 0.7, 0.8);
     check_same(KernelArith(matern) * KernelArith(quadratic),
                KernelArith(AutoDiff(AutoMatern2(matern))) * KernelArith(quadratic));
 }

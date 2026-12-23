@@ -1105,36 +1105,41 @@ impl Kernel for HyperTan
 
 /// The Inverse Multiquadric Kernel.
 ///
-/// k(x,y) = 1 / sqrt(||x-y||² + c²)
+/// k(x,y) = A / sqrt(1 + ||x-y||² / l²)
+///
+/// Where A is the amplitude and l the length scale.
 ///
 /// It decreases slowly with the distance, which keeps far away points correlated.
-/// `c` must not be zero.
+/// It is a [`RationalQuadratic`] kernel with `alpha = 1/2`.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct InverseMultiquadric
 {
-    /// Constant added to square of difference.
-    pub c: f64
+    /// The length scale of the kernel.
+    pub ls: f64,
+    /// The amplitude of the kernel.
+    pub ampl: f64
 }
 
 impl InverseMultiquadric
 {
     /// Constructs a new Inverse Multiquadric Kernel.
-    pub fn new(c: f64) -> InverseMultiquadric
+    pub fn new(ls: f64, ampl: f64) -> InverseMultiquadric
     {
-        InverseMultiquadric { c }
+        InverseMultiquadric { ls, ampl }
     }
 }
 
 /// Constructs a default Inverse Multiquadric Kernel.
 ///
 /// The defaults are:
-/// - c = 1
+/// - ls = 1
+/// - ampl = 1
 impl Default for InverseMultiquadric
 {
     fn default() -> InverseMultiquadric
     {
-        InverseMultiquadric { c: 1f64 }
+        InverseMultiquadric { ls: 1f64, ampl: 1f64 }
     }
 }
 
@@ -1142,7 +1147,12 @@ impl Kernel for InverseMultiquadric
 {
     fn nb_parameters(&self) -> usize
     {
-        1
+        2
+    }
+
+    fn is_scalable(&self) -> bool
+    {
+        true
     }
 
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -1150,7 +1160,7 @@ impl Kernel for InverseMultiquadric
                                                                     x2: &SRowVector<S2>)
                                                                     -> f64
     {
-        1. / (distance_squared(x1, x2) + self.c * self.c).sqrt()
+        self.ampl.abs() / (1. + distance_squared(x1, x2) / self.ls.powi(2)).sqrt()
     }
 
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -1158,26 +1168,35 @@ impl Kernel for InverseMultiquadric
                                                                       x2: &SRowVector<S2>)
                                                                       -> Vec<f64>
     {
-        let grad_c = -self.c / (distance_squared(x1, x2) + self.c * self.c).powf(1.5);
-        vec![grad_c]
+        let distance_squared = distance_squared(x1, x2);
+        let base = 1. / (1. + distance_squared / self.ls.powi(2)).sqrt();
+        let grad_ls = self.ampl.abs() * base.powi(3) * distance_squared / self.ls.powi(3);
+        let grad_ampl = self.ampl.signum() * base;
+        vec![grad_ls, grad_ampl]
+    }
+
+    fn rescale(&mut self, scale: f64)
+    {
+        self.ampl *= scale;
     }
 
     fn get_parameters(&self) -> Vec<f64>
     {
-        vec![self.c]
+        vec![self.ls, self.ampl]
     }
 
     fn set_parameters(&mut self, parameters: &[f64])
     {
-        self.c = parameters[0];
+        self.ls = parameters[0];
+        self.ampl = parameters[1];
     }
 
     fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
                                                                             training_inputs: &SMatrix<SM>,
-                                                                            _training_outputs: &SVector<SV>)
+                                                                            training_outputs: &SVector<SV>)
     {
-        // `c` is both a length scale and the inverse of the amplitude, this is a compromise that works well in practice.
-        self.c = fit_bandwidth_mean(training_inputs).map_or(self.c, |distance| distance / 2.);
+        self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
 }
 
@@ -1185,23 +1204,27 @@ impl Kernel for InverseMultiquadric
 
 /// The Rational Quadratic Kernel.
 ///
-/// k(x,y) = (1 + ||x-y||² / (2αl²))^-α
+/// k(x,y) = A (1 + ||x-y||² / (2αl²))^-α
+///
+/// Where A is the amplitude, l the length scale and α controls the weight of the large distances.
+/// It is a mix of gaussian kernels with different length scales.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct RationalQuadratic
 {
     /// Controls inverse power and difference scale.
     pub alpha: f64,
     /// Length scale controls scale of difference.
-    pub ls: f64
+    pub ls: f64,
+    /// The amplitude of the kernel.
+    pub ampl: f64
 }
 
 impl RationalQuadratic
 {
     /// Constructs a new Rational Quadratic Kernel.
-    pub fn new(alpha: f64, ls: f64) -> RationalQuadratic
+    pub fn new(alpha: f64, ls: f64, ampl: f64) -> RationalQuadratic
     {
-        RationalQuadratic { alpha, ls }
+        RationalQuadratic { alpha, ls, ampl }
     }
 }
 
@@ -1210,11 +1233,12 @@ impl RationalQuadratic
 /// The defaults are:
 /// - alpha = 1
 /// - ls = 1
+/// - ampl = 1
 impl Default for RationalQuadratic
 {
     fn default() -> RationalQuadratic
     {
-        RationalQuadratic { alpha: 1f64, ls: 1f64 }
+        RationalQuadratic { alpha: 1f64, ls: 1f64, ampl: 1f64 }
     }
 }
 
@@ -1222,7 +1246,12 @@ impl Kernel for RationalQuadratic
 {
     fn nb_parameters(&self) -> usize
     {
-        2
+        3
+    }
+
+    fn is_scalable(&self) -> bool
+    {
+        true
     }
 
     fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -1231,7 +1260,8 @@ impl Kernel for RationalQuadratic
                                                                     -> f64
     {
         let distance_squared = distance_squared(x1, x2);
-        (1f64 + distance_squared / (2f64 * self.alpha * self.ls * self.ls)).powf(-self.alpha)
+        self.ampl.abs()
+        * (1f64 + distance_squared / (2f64 * self.alpha * self.ls * self.ls)).powf(-self.alpha)
     }
 
     fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
@@ -1245,28 +1275,37 @@ impl Kernel for RationalQuadratic
         let distance_squared = distance_squared(x1, x2);
         let x = distance_squared / (2. * l.powi(2) * self.alpha);
         let log_term = x.ln_1p();
-        let kernel = (-self.alpha * log_term).exp();
+        let power = (-self.alpha * log_term).exp();
+        let kernel = self.ampl.abs() * power;
         let grad_alpha = kernel * (x / (1. + x) - log_term);
         let grad_ls = kernel * distance_squared / ((1. + x) * self.ls.powi(3));
-        vec![grad_alpha, grad_ls]
+        let grad_ampl = self.ampl.signum() * power;
+        vec![grad_alpha, grad_ls, grad_ampl]
+    }
+
+    fn rescale(&mut self, scale: f64)
+    {
+        self.ampl *= scale;
     }
 
     fn get_parameters(&self) -> Vec<f64>
     {
-        vec![self.alpha, self.ls]
+        vec![self.alpha, self.ls, self.ampl]
     }
 
     fn set_parameters(&mut self, parameters: &[f64])
     {
         self.alpha = parameters[0];
         self.ls = parameters[1];
+        self.ampl = parameters[2];
     }
 
     fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
                                                                             training_inputs: &SMatrix<SM>,
-                                                                            _training_outputs: &SVector<SV>)
+                                                                            training_outputs: &SVector<SV>)
     {
         self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
+        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
 }
 
@@ -1909,16 +1948,16 @@ mod tests
     #[test]
     fn inverse_multiquadric_gradient()
     {
-        check_gradient("InverseMultiquadric", InverseMultiquadric::new(0.7));
-        check_gradient("InverseMultiquadric", InverseMultiquadric::new(-0.7));
+        check_gradient("InverseMultiquadric", InverseMultiquadric::new(1.3, 0.7));
+        check_gradient("InverseMultiquadric", InverseMultiquadric::new(-1.3, -0.7));
     }
 
     #[test]
     fn rational_quadratic_gradient()
     {
-        check_gradient("RationalQuadratic", RationalQuadratic::new(1.4, 0.7));
-        check_gradient("RationalQuadratic", RationalQuadratic::new(1.4, -0.7));
-        check_gradient("RationalQuadratic", RationalQuadratic::new(2000.0, 0.7));
+        check_gradient("RationalQuadratic", RationalQuadratic::new(1.4, 0.7, 0.8));
+        check_gradient("RationalQuadratic", RationalQuadratic::new(1.4, -0.7, -0.8));
+        check_gradient("RationalQuadratic", RationalQuadratic::new(2000.0, 0.7, 0.8));
     }
 
     #[test]
@@ -1954,6 +1993,15 @@ mod tests
         assert!((Matern2Ard::new(vec![1.3, 1.3], 0.7).kernel(&x1, &x2) - matern).abs() < 1e-12);
     }
 
+    #[test]
+    fn inverse_multiquadric_is_a_rational_quadratic()
+    {
+        let x1 = RowDVector::from_vec(vec![0.5, 1.0]);
+        let x2 = RowDVector::from_vec(vec![1.5, -0.3]);
+        let expected = RationalQuadratic::new(0.5, 1.3, 0.7).kernel(&x1, &x2);
+        assert!((InverseMultiquadric::new(1.3, 0.7).kernel(&x1, &x2) - expected).abs() < 1e-12);
+    }
+
     /// A covariance matrix cannot have a negative eigenvalue.
     fn check_covariance<K: Kernel>(name: &str, kernel: K)
     {
@@ -1972,8 +2020,8 @@ mod tests
         check_covariance("Exponential", Exponential::new(1.3, 0.7));
         check_covariance("Matern1", Matern1::new(1.3, 0.7));
         check_covariance("Matern2", Matern2::new(1.3, 0.7));
-        check_covariance("InverseMultiquadric", InverseMultiquadric::new(0.7));
-        check_covariance("RationalQuadratic", RationalQuadratic::new(1.4, 0.7));
+        check_covariance("InverseMultiquadric", InverseMultiquadric::new(1.3, 0.7));
+        check_covariance("RationalQuadratic", RationalQuadratic::new(1.4, 0.7, 0.8));
         check_covariance("Constant", Constant::new(0.7));
         check_covariance("Periodic", Periodic::new(1.3, 1.7, 0.7));
         check_covariance("GaussianArd", GaussianArd::new(vec![1.3, 0.4], 0.7));

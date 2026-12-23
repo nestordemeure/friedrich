@@ -4,6 +4,8 @@
 //! Human readable formats, such as JSON, store the values that are not finite as `null`.
 
 use nalgebra::{Cholesky, DMatrix, DVector, Dyn};
+use crate::parameters::kernel::RationalQuadratic;
+use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Values, number of rows and number of columns of a matrix.
@@ -85,5 +87,83 @@ impl<'de> Deserialize<'de> for UnusedOption
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>
     {
         Option::<f64>::deserialize(deserializer).map(|_| UnusedOption)
+    }
+}
+
+/// Format of the `RationalQuadratic` kernel when the fields have a name.
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "RationalQuadratic")]
+struct NamedRationalQuadratic
+{
+    alpha: f64,
+    ls: f64,
+    /// Older models have no amplitude.
+    #[serde(default = "default_amplitude")]
+    ampl: f64
+}
+
+fn default_amplitude() -> f64
+{
+    1.
+}
+
+/// Binary formats have no field names.
+/// They start with a NaN, to distinguish them from older models that only contain `alpha` and `ls`.
+impl Serialize for RationalQuadratic
+{
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    {
+        let RationalQuadratic { alpha, ls, ampl } = *self;
+        if serializer.is_human_readable()
+        {
+            NamedRationalQuadratic { alpha, ls, ampl }.serialize(serializer)
+        }
+        else
+        {
+            (f64::NAN, alpha, ls, ampl).serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RationalQuadratic
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>
+    {
+        struct BinaryVisitor;
+
+        impl<'de> Visitor<'de> for BinaryVisitor
+        {
+            type Value = RationalQuadratic;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result
+            {
+                formatter.write_str("the parameters of a RationalQuadratic kernel")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> Result<Self::Value, A::Error>
+            {
+                let mut next =
+                    || values.next_element::<f64>()?.ok_or_else(|| A::Error::custom("missing parameter"));
+                let first = next()?;
+                if first.is_nan()
+                {
+                    Ok(RationalQuadratic::new(next()?, next()?, next()?))
+                }
+                else
+                {
+                    Ok(RationalQuadratic::new(first, next()?, default_amplitude()))
+                }
+            }
+        }
+
+        if deserializer.is_human_readable()
+        {
+            let NamedRationalQuadratic { alpha, ls, ampl } = Deserialize::deserialize(deserializer)?;
+            Ok(RationalQuadratic { alpha, ls, ampl })
+        }
+        else
+        {
+            deserializer.deserialize_tuple(4, BinaryVisitor)
+        }
     }
 }
