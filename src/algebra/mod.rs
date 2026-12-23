@@ -116,12 +116,13 @@ pub fn make_cholesky(matrix: DMatrix<f64>,
 
     // Adds the smallest jitter that makes the decomposition succeed.
     let diagonal = matrix.diagonal();
-    let mean = variances.mean();
+    // The rounding errors of a row are proportional to its variance, the minimum is for rows full of zeros.
+    let minimum = 1e-12 * variances.mean();
+    let scales = variances.map(|v| v.max(minimum));
     for exponent in -12..=-4
     {
-        let jitter = mean * 10f64.powi(exponent);
         let mut jittered = matrix.clone();
-        jittered.set_diagonal(&diagonal.add_scalar(jitter));
+        jittered.set_diagonal(&(&diagonal + &scales * 10f64.powi(exponent)));
         if let Some(cholesky) = jittered.cholesky().filter(|c| is_well_conditioned(c, variances))
         {
             return Ok(cholesky);
