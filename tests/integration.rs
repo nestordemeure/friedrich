@@ -134,7 +134,7 @@ fn matern2_fit_recovers_sine()
     let prediction: f64 = gp.predict(&vec![1.1]);
     let expected = 1.1f64.sin();
     assert!((prediction - expected).abs() < 0.05, "expected ≈ {expected}, got {prediction}");
-    assert!(gp.kernel.ls < 100.0, "the length scale diverged: {}", gp.kernel.ls);
+    assert!(gp.kernel().ls < 100.0, "the length scale diverged: {}", gp.kernel().ls);
 }
 
 /// Helper: a sine with a small perturbation.
@@ -177,7 +177,7 @@ fn fit_improves_likelihood_of_non_scalable_kernel()
         let before = gp.likelihood();
         gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
         assert!(gp.likelihood() > before, "noise {noise}: from {before} to {}", gp.likelihood());
-        assert!(gp.noise > 0.02 && gp.noise < 0.2, "noise {noise} was fitted to {}", gp.noise);
+        assert!(gp.noise() > 0.02 && gp.noise() < 0.2, "noise {noise} was fitted to {}", gp.noise());
     }
 }
 
@@ -196,7 +196,7 @@ fn one_step_fit_uses_optimal_scale()
     // The amplitude step is 10% at most, thus rescaling again must not help much.
     for factor in [0.5f64, 2.0]
     {
-        let rescaled = build(gp.kernel.ampl * factor, gp.noise * factor.sqrt());
+        let rescaled = build(gp.kernel().ampl * factor, gp.noise() * factor.sqrt());
         assert!(gp.likelihood() > rescaled.likelihood(), "a factor of {factor} improves the likelihood");
     }
 }
@@ -209,7 +209,7 @@ fn fit_does_not_depend_on_parameter_sign()
         let kernel = friedrich::kernel::Gaussian::new(ls, 1.0);
         let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(0.1).train();
         gp.fit_parameters(false, true, 50, 0.001, chrono::Duration::seconds(60));
-        gp.kernel.ls
+        gp.kernel().ls
     };
     let (positive, negative) = (fit(0.5), fit(-0.5));
     assert!((positive + negative).abs() < 1e-9, "{positive} and {negative} should be opposite");
@@ -292,7 +292,9 @@ fn model_stays_usable_after_failed_fit()
     let result = gp.try_fit_parameters(false, true, 1000, 0.0, chrono::Duration::seconds(60));
     assert!(result.is_err());
 
-    assert!(gp.kernel.gaussian.ls > 0.5 && gp.kernel.gaussian.ls <= 1.0, "got {}", gp.kernel.gaussian.ls);
+    assert!(gp.kernel().gaussian.ls > 0.5 && gp.kernel().gaussian.ls <= 1.0,
+            "got {}",
+            gp.kernel().gaussian.ls);
     let prediction: f64 = gp.predict(&vec![1.05]);
     assert!((prediction - 1.05f64.sin()).abs() < 0.2, "got {prediction}");
 }
@@ -411,7 +413,7 @@ fn linear_and_polynomial_fits_find_the_offset()
             Some(d) =>
             {
                 let gp = builder.set_kernel(Polynomial::new(1.0, 0.0, d)).train();
-                assert_eq!(gp.kernel.d, d);
+                assert_eq!(gp.kernel().d, d);
                 gp.predict(&point)
             }
         };
@@ -441,7 +443,7 @@ fn ard_fit_finds_the_useful_dimension()
                                                       .fit_kernel()
                                                       .train();
     // Relative to the range of each dimension.
-    let (useful, useless) = (gp.kernel.ls[0] / 6.0, gp.kernel.ls[1] / 100.0);
+    let (useful, useless) = (gp.kernel().ls[0] / 6.0, gp.kernel().ls[1] / 100.0);
     assert!(useless > 5.0 * useful, "useful {useful}, useless {useless}");
 }
 
@@ -455,7 +457,7 @@ fn periodic_kernel_extrapolates()
                                                       .fit_kernel()
                                                       .train();
     let prediction: f64 = gp.predict(&vec![8.5]);
-    assert!((prediction - 1.0).abs() < 0.1, "got {prediction} with a period of {}", gp.kernel.period);
+    assert!((prediction - 1.0).abs() < 0.1, "got {prediction} with a period of {}", gp.kernel().period);
 }
 
 #[test]
@@ -516,7 +518,7 @@ fn each_column_can_have_its_own_kernel()
     // The length scales match the number of selected columns.
     let ard = OnColumns::new(vec![0], GaussianArd::default());
     let gp = GaussianProcess::builder(inputs, outputs).set_kernel(ard).fit_kernel().train();
-    assert_eq!(gp.kernel.kernel.ls.len(), 1);
+    assert_eq!(gp.kernel().kernel.ls.len(), 1);
 }
 
 #[test]
@@ -565,9 +567,9 @@ fn predictions_follow_every_update()
     let check =
         |gp: &GaussianProcess<Gaussian, friedrich::prior::ConstantPrior>, inputs: &[f64], outputs: &[f64]| {
             let inputs: Vec<Vec<f64>> = inputs.iter().map(|&x| vec![x]).collect();
-            let expected = GaussianProcess::builder(inputs, outputs.to_vec()).set_kernel(gp.kernel)
-                                                                             .set_noise(gp.noise)
-                                                                             .set_prior(gp.prior.clone())
+            let expected = GaussianProcess::builder(inputs, outputs.to_vec()).set_kernel(*gp.kernel())
+                                                                             .set_noise(gp.noise())
+                                                                             .set_prior(gp.prior().clone())
                                                                              .train();
             let points = vec![vec![0.3], vec![2.2], vec![9.0]];
             let (means, expected_means) = (gp.predict(&points), expected.predict(&points));
@@ -591,4 +593,26 @@ fn predictions_follow_every_update()
         gp.fit_parameters(fit_prior, fit_kernel, 10, 0.05, chrono::Duration::seconds(60));
         check(&gp, &inputs, &outputs);
     }
+}
+
+#[test]
+fn set_parameters_is_equivalent_to_a_new_model()
+{
+    use friedrich::prior::{ConstantPrior, Prior};
+    let (inputs, outputs) = noisy_sine();
+    let point = vec![1.1];
+    let mut gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).fit_kernel().fit_prior().train();
+    gp.set_parameters(ConstantPrior::new(2.0), Gaussian::new(3.0, 0.5), 0.4);
+
+    let new = GaussianProcess::new(ConstantPrior::new(2.0), Gaussian::new(3.0, 0.5), 0.4, inputs, outputs);
+    let (mean, variance): (f64, f64) = gp.predict_mean_variance(&point);
+    let (expected_mean, expected_variance): (f64, f64) = new.predict_mean_variance(&point);
+    assert!((mean - expected_mean).abs() < 1e-9, "mean {mean}, expected {expected_mean}");
+    assert!((variance - expected_variance).abs() < 1e-9, "variance {variance}, expected {expected_variance}");
+    assert!((gp.likelihood() - new.likelihood()).abs() < 1e-9);
+
+    // The model is unchanged after an error.
+    assert!(gp.try_set_parameters(ConstantPrior::default(1), Gaussian::new(f64::NAN, 1.0), 0.1).is_err());
+    assert_eq!(gp.predict_mean_variance(&point), (mean, variance));
+    assert_eq!((gp.kernel().ls, gp.noise()), (3.0, 0.4));
 }

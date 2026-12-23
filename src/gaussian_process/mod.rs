@@ -68,11 +68,11 @@ mod saved;
 pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
 {
     /// Value to which the process will regress in the absence of information.
-    pub prior: PriorType,
+    prior: PriorType,
     /// Kernel used to fit the process on the data.
-    pub kernel: KernelType,
+    kernel: KernelType,
     /// Standard deviation of the noise of the outputs, as provided by the user or deduced by the optimizer.
-    pub noise: f64,
+    noise: f64,
     #[cfg(feature = "friedrich_serde")]
     #[serde(rename = "cholesky_epsilon")]
     unused_option: crate::algebra::serialization::UnusedOption,
@@ -163,7 +163,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                              training_outputs: T::InVector)
                              -> Result<Self, CholeskyError>
     {
-        assert!(noise >= 0., "The noise parameter should non-negative but we tried to set it to {}", noise);
+        assert!(noise >= 0.,
+                "The noise parameter should be non-negative but we tried to set it to {}",
+                noise);
         let training_inputs = T::into_dmatrix(training_inputs);
         let training_outputs = T::into_dvector(training_outputs);
         assert_eq!(training_inputs.nrows(), training_outputs.nrows());
@@ -183,6 +185,80 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                              covmat_cholesky,
                              weights })
     }
+
+    //----------------------------------------------------------------------------------------------
+    // PARAMETERS
+
+    /// Returns the prior, the value to which the process regresses in the absence of information.
+    pub fn prior(&self) -> &PriorType
+    {
+        &self.prior
+    }
+
+    /// Returns the kernel.
+    pub fn kernel(&self) -> &KernelType
+    {
+        &self.kernel
+    }
+
+    /// Returns the noise, the standard deviation of the noise of the outputs.
+    pub fn noise(&self) -> f64
+    {
+        self.noise
+    }
+
+    /// Sets the parameters and retrains the model, without fitting them.
+    ///
+    /// ```rust
+    /// # use friedrich::gaussian_process::GaussianProcess;
+    /// # use friedrich::kernel::Gaussian;
+    /// # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
+    /// # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
+    /// # let mut gp = GaussianProcess::default(training_inputs, training_outputs);
+    /// // Changes the kernel, keeps the prior and the noise.
+    /// let kernel = Gaussian::new(2.0, gp.kernel().ampl);
+    /// gp.set_parameters(gp.prior().clone(), kernel, gp.noise());
+    /// ```
+    ///
+    /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_set_parameters`].
+    pub fn set_parameters(&mut self, prior: PriorType, kernel: KernelType, noise: f64)
+    {
+        self.try_set_parameters(prior, kernel, noise).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Same as [`GaussianProcess::set_parameters`] but returns an error if the Cholesky decomposition fails.
+    ///
+    /// After an error, the model is unchanged.
+    pub fn try_set_parameters(&mut self,
+                              prior: PriorType,
+                              kernel: KernelType,
+                              noise: f64)
+                              -> Result<(), CholeskyError>
+    {
+        assert!(noise >= 0.,
+                "The noise parameter should be non-negative but we tried to set it to {}",
+                noise);
+        let previous_kernel = std::mem::replace(&mut self.kernel, kernel);
+        let previous_noise = std::mem::replace(&mut self.noise, noise);
+        if let Err(error) = self.retrain()
+        {
+            self.kernel = previous_kernel;
+            self.noise = previous_noise;
+            return Err(error);
+        }
+
+        // The model is trained on the residual of the prior.
+        let inputs = self.training_inputs.as_matrix();
+        let training_outputs =
+            self.training_outputs.as_vector() + self.prior.prior(&inputs) - prior.prior(&inputs);
+        self.training_outputs.assign(&training_outputs);
+        self.prior = prior;
+        self.update_weights();
+        Ok(())
+    }
+
+    //----------------------------------------------------------------------------------------------
+    // SAMPLES
 
     /// Adds new samples to the model.
     ///
@@ -243,6 +319,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         self.update_weights();
         Ok(())
     }
+
+    //----------------------------------------------------------------------------------------------
+    // LIKELIHOOD
 
     /// Computes the log likelihood of the current model given the training data.
     ///
