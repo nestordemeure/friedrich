@@ -1128,10 +1128,10 @@ impl Kernel for RationalQuadratic
         // Compute gradient.
         let distance_squared = (x1 - x2).norm_squared();
         let x = distance_squared / (2. * l.powi(2) * self.alpha);
-        let grad_alpha = (1. + x).powf(-self.alpha) * (x / (1. + x) - x.ln_1p());
-        let grad_ls = distance_squared
-                      * (distance_squared / (2. * self.alpha * l * l) + 1.).powf(-self.alpha - 1.)
-                      / self.ls.powi(3);
+        let log_term = x.ln_1p();
+        let kernel = (-self.alpha * log_term).exp();
+        let grad_alpha = kernel * (x / (1. + x) - log_term);
+        let grad_ls = kernel * distance_squared / ((1. + x) * self.ls.powi(3));
         vec![grad_alpha, grad_ls]
     }
 
