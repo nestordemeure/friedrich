@@ -32,6 +32,7 @@ use nalgebra::{DMatrix, DVector};
 ///     .fit_prior()
 ///     .train();
 /// ```
+#[derive(Clone, Debug)]
 pub struct GaussianProcessBuilder<KernelType: Kernel, PriorType: Prior>
 {
     /// Value to which the process will regress in the absence of information.

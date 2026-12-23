@@ -41,6 +41,7 @@ use std::marker::PhantomData;
 /// let mut rng = rand::rng();
 /// println!("samples a value : {}", sampler.sample(&mut rng));
 /// ```
+#[derive(Clone, Debug)]
 pub struct MultivariateNormal<T: Input>
 {
     mean: DVector<f64>,

@@ -736,3 +736,20 @@ fn training_without_samples_is_rejected()
 {
     GaussianProcess::default(Vec::<Vec<f64>>::new(), vec![]);
 }
+
+#[test]
+fn a_clone_is_independent()
+{
+    let gp = make_gp();
+    let point = vec![5.0];
+    let before: f64 = gp.predict(&point);
+    let mut clone = gp.clone();
+    clone.add_samples(&point, &10.0);
+    assert!(clone.predict(&point) > before + 1.0);
+    assert_eq!(gp.predict(&point), before);
+
+    // The debug output contains the parameters but not the data.
+    let debug = format!("{gp:?}");
+    assert!(debug.contains("SquaredExp") && debug.contains("nb_samples: 5"), "{debug}");
+    assert!(debug.len() < 300, "{debug}");
+}

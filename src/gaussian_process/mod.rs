@@ -46,6 +46,7 @@ pub use crate::algebra::CholeskyError;
 use crate::conversion::Input;
 use crate::parameters::{kernel, kernel::Kernel, prior, prior::Prior};
 use chrono::Duration;
+use std::fmt::Debug;
 use nalgebra::{allocator::Allocator, storage::Storage, Cholesky, DMatrix, DVector, DefaultAllocator, Dim, Dyn,
            Matrix, OMatrix};
 
@@ -61,6 +62,7 @@ mod optimizer;
 mod saved;
 
 /// A gaussian process that can be used to make predictions based on its training data.
+#[derive(Clone)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "friedrich_serde",
            serde(try_from = "saved::SavedGaussianProcess<KernelType, PriorType>",
@@ -85,6 +87,23 @@ pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
     /// Product of the inverse of the covariance matrix and of the outputs, stored to speed up the predictions.
     #[cfg_attr(feature = "friedrich_serde", serde(skip_serializing))]
     weights: DVector<f64>
+}
+
+/// Displays the parameters and the size of the training data, but not the data.
+impl<KernelType: Kernel + Debug, PriorType: Prior + Debug> Debug for GaussianProcess<KernelType, PriorType>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
+    {
+        let inputs = self.training_inputs.as_matrix();
+        f.debug_struct("GaussianProcess")
+         .field("prior", &self.prior)
+         .field("kernel", &self.kernel)
+         .field("noise", &self.noise)
+         .field("has_sample_noises", &self.sample_noises.is_some())
+         .field("nb_samples", &inputs.nrows())
+         .field("input_dimension", &inputs.ncols())
+         .finish_non_exhaustive()
+    }
 }
 
 /// Computes the variance of the noise of a sample.
@@ -302,7 +321,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Adds new samples to the model.
     ///
     /// Updates the model (which is faster than retraining it from scratch) but does not refit the parameters.
-    /// Use [`GaussianProcess::add_noisy_samples`] if you know the noise of each sample.
+    ///
+    /// The new samples only have the noise that is common to all samples, see [`GaussianProcess::noise`].
+    /// It is zero by default for a model built with [`GaussianProcessBuilder::set_sample_noises`], the new samples are then considered exact.
+    /// Use [`GaussianProcess::add_noisy_samples`] if you know their noise.
     ///
     /// ```rust
     /// # use friedrich::gaussian_process::GaussianProcess;

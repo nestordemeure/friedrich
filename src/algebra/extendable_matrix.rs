@@ -11,6 +11,7 @@ use nalgebra::{storage::Storage, Dyn, U1};
 // MATRIX
 
 /// A matrix that can grow to add additional rows efficiently.
+#[derive(Clone)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct EMatrix
 {
@@ -74,6 +75,7 @@ impl EMatrix
 // VECTOR
 
 /// A vector that can grow to add additional entries efficiently.
+#[derive(Clone)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct EVector
 {
