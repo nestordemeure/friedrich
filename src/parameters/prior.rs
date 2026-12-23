@@ -13,6 +13,9 @@
 //! let gp = GaussianProcess::builder(training_inputs, training_outputs).set_prior(LinearPrior::default(input_dimension))
 //!                                                                     .fit_prior()
 //!                                                                     .train();
+//!
+//! // The fitted parameters are public.
+//! println!("slope: {}, intercept: {}", gp.prior().weights[0], gp.prior().intercept);
 //! ```
 //!
 //! The process is trained on the residual of the prior, a good prior can thus significantly improve the precision of the model.
@@ -79,7 +82,8 @@ impl Prior for ZeroPrior
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct ConstantPrior
 {
-    c: f64
+    /// The value returned for all inputs.
+    pub c: f64
 }
 
 impl ConstantPrior
@@ -122,8 +126,10 @@ impl Prior for ConstantPrior
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct LinearPrior
 {
-    weights: DVector<f64>,
-    intercept: f64
+    /// The slope for each input dimension.
+    pub weights: DVector<f64>,
+    /// The value at the origin.
+    pub intercept: f64
 }
 
 impl LinearPrior
