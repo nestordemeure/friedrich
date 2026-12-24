@@ -63,7 +63,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     /// The defaults are:
     /// - constant prior (0 unless fitted)
     /// - a gaussian kernel
-    /// - a noise of 10% of the standard deviation of the outputs, once the prior is removed (or of the kernel if the outputs are identical), or zero if the noise of each sample is given
+    /// - a noise of 10% of the standard deviation of the outputs, once the prior is removed unless it explains them exactly (or of the kernel if they are identical), or zero if the noise of each sample is given
     /// - no parameter is fitted
     /// - a fit runs for a maximum of 100 iterations or one hour, and stops if the next iteration should improve the log-likelihood by less than 0.01
     pub fn new<T: Input>(training_inputs: T, training_outputs: T::InVector) -> Self

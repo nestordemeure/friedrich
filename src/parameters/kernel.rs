@@ -121,6 +121,7 @@ pub trait Kernel: Default
     }
 
     /// Optional, sets the kernel parameters from the training data using fast heuristics.
+    /// The outputs are what is left once the prior is removed, unless it explains them exactly.
     /// This is used as a starting point for the fit.
     fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
                                                                             _training_inputs: &SMatrix<SM>,
