@@ -643,6 +643,59 @@ fn is_scalable<K: Kernel>(kernel: &mut K) -> bool
     kernel.rescale(1.)
 }
 
+/// Computes the dot products of an input and several others.
+fn dots(x: &[f64], inputs: &Inputs, products: &mut [f64])
+{
+    products.fill(0.);
+    for (column, a) in x.iter().enumerate()
+    {
+        for (product, b) in products.iter_mut().zip(inputs.column(column))
+        {
+            *product += a * b;
+        }
+    }
+}
+
+/// Computes the squared norm of several inputs.
+fn squared_norms(inputs: &Inputs) -> Vec<f64>
+{
+    let mut norms = vec![0.; inputs.nrows()];
+    for column in 0..inputs.ncols()
+    {
+        for (norm, value) in norms.iter_mut().zip(inputs.column(column))
+        {
+            *norm += value * value;
+        }
+    }
+    norms
+}
+
+/// Computes a power, faster for the small exponents.
+#[inline(always)]
+fn power(x: f64, exponent: f64) -> f64
+{
+    if exponent == 0.
+    {
+        1.
+    }
+    else if exponent == 1.
+    {
+        x
+    }
+    else if exponent == 2.
+    {
+        x * x
+    }
+    else if exponent == 3.
+    {
+        x * x * x
+    }
+    else
+    {
+        x.powf(exponent)
+    }
+}
+
 /// Computes the dot product of two inputs.
 fn dot(x: &[f64], y: &[f64]) -> f64
 {
@@ -1218,6 +1271,16 @@ impl Kernel for Linear
         gradient[0] = self.c.signum();
     }
 
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        dots(x, inputs, covariances);
+    }
+
+    fn gradient_batch(&self, _x: &[f64], _inputs: &Inputs, gradients: &mut [f64])
+    {
+        gradients.fill(0.);
+    }
+
     fn get_parameters(&self) -> Vec<f64>
     {
         vec![self.c]
@@ -1285,16 +1348,39 @@ impl Kernel for Polynomial
 
     fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        (self.alpha.abs() * dot(x, y) + self.c.abs()).powf(self.d)
+        power(self.alpha.abs() * dot(x, y) + self.c.abs(), self.d)
     }
 
     fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
         let product = dot(x, y);
         let inner_term = self.alpha.abs() * product + self.c.abs();
-        let grad_inner = self.d * inner_term.powf(self.d - 1.);
+        let grad_inner = self.d * power(inner_term, self.d - 1.);
         gradient[0] = self.alpha.signum() * product * grad_inner;
         gradient[1] = self.c.signum() * grad_inner;
+    }
+
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        dots(x, inputs, covariances);
+        for covariance in covariances
+        {
+            *covariance = power(self.alpha.abs() * *covariance + self.c.abs(), self.d);
+        }
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        let (gradients_alpha, gradients_c) = gradients.split_at_mut(inputs.nrows());
+        dots(x, inputs, gradients_alpha);
+        for (gradient_alpha, gradient_c) in gradients_alpha.iter_mut().zip(gradients_c)
+        {
+            let product = *gradient_alpha;
+            let inner_term = self.alpha.abs() * product + self.c.abs();
+            let grad_inner = self.d * power(inner_term, self.d - 1.);
+            *gradient_alpha = self.alpha.signum() * product * grad_inner;
+            *gradient_c = self.c.signum() * grad_inner;
+        }
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -1727,6 +1813,26 @@ impl Kernel for HyperTan
         gradient[1] = grad_c;
     }
 
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        dots(x, inputs, covariances);
+        for covariance in covariances
+        {
+            *covariance = (self.alpha * *covariance + self.c).tanh();
+        }
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        let (gradients_alpha, gradients_c) = gradients.split_at_mut(inputs.nrows());
+        dots(x, inputs, gradients_alpha);
+        for (gradient_alpha, gradient_c) in gradients_alpha.iter_mut().zip(gradients_c)
+        {
+            *gradient_c = 1. / (self.alpha * *gradient_alpha + self.c).cosh().powi(2);
+            *gradient_alpha *= *gradient_c;
+        }
+    }
+
     fn get_parameters(&self) -> Vec<f64>
     {
         vec![self.alpha, self.c]
@@ -1845,6 +1951,34 @@ impl Default for RationalQuadratic
     }
 }
 
+impl RationalQuadratic
+{
+    /// Computes the kernel from a squared distance.
+    #[inline(always)]
+    fn covariance(&self, distance_squared: f64) -> f64
+    {
+        // The minimum avoids a division by zero, the kernel is constant if alpha is zero.
+        let alpha = self.alpha.abs().max(1e-100);
+        let base = distance_squared / (2. * self.ls * self.ls * alpha);
+        // Equal to (1 + base)^-alpha - 1, without the rounding errors of 1 + base that a large alpha amplifies.
+        self.ampl.abs() * exp_m1_negative(-alpha * base.ln_1p())
+    }
+
+    /// Computes the derivative of the kernel for each parameter from a squared distance.
+    #[inline(always)]
+    fn covariance_gradient(&self, distance_squared: f64) -> [f64; 3]
+    {
+        let alpha = self.alpha.abs();
+        let base = distance_squared / (2. * self.ls * self.ls * alpha);
+        let log_term = base.ln_1p();
+        let (similarity, similarity_m1) = exp_and_exp_m1(-alpha * log_term);
+        let kernel = self.ampl.abs() * similarity;
+        [self.alpha.signum() * kernel * (base / (1. + base) - log_term),
+         kernel * distance_squared / ((1. + base) * self.ls * self.ls * self.ls),
+         self.ampl.signum() * similarity_m1]
+    }
+}
+
 impl Kernel for RationalQuadratic
 {
     fn nb_parameters(&self) -> usize
@@ -1854,26 +1988,12 @@ impl Kernel for RationalQuadratic
 
     fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        // The minimum avoids a division by zero, the kernel is constant if alpha is zero.
-        let alpha = self.alpha.abs().max(1e-100);
-        let base = distance_squared(x, y) / (2. * self.ls.powi(2) * alpha);
-        // Equal to (1 + base)^-alpha - 1, without the rounding errors of 1 + base that a large alpha amplifies.
-        self.ampl.abs() * exp_m1_negative(-alpha * base.ln_1p())
+        self.covariance(distance_squared(x, y))
     }
 
     fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        // Sanitize parameters.
-        let alpha = self.alpha.abs();
-        // Compute gradient.
-        let distance_squared = distance_squared(x, y);
-        let base = distance_squared / (2. * self.ls.powi(2) * alpha);
-        let log_term = base.ln_1p();
-        let (similarity, similarity_m1) = exp_and_exp_m1(-alpha * log_term);
-        let kernel = self.ampl.abs() * similarity;
-        gradient[0] = self.alpha.signum() * kernel * (base / (1. + base) - log_term);
-        gradient[1] = kernel * distance_squared / ((1. + base) * self.ls.powi(3));
-        gradient[2] = self.ampl.signum() * similarity_m1;
+        gradient.copy_from_slice(&self.covariance_gradient(distance_squared(x, y)));
     }
 
     fn constant(&self) -> f64
@@ -1884,6 +2004,26 @@ impl Kernel for RationalQuadratic
     fn constant_gradient(&self, gradient: &mut [f64])
     {
         gradient.copy_from_slice(&[0., 0., self.ampl.signum()]);
+    }
+
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        distances_squared(x, inputs, &[], covariances);
+        covariances.iter_mut().for_each(|covariance| *covariance = self.covariance(*covariance));
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        let nb_inputs = inputs.nrows();
+        let mut distances = vec![0.; nb_inputs];
+        distances_squared(x, inputs, &[], &mut distances);
+        for (row, distance_squared) in distances.into_iter().enumerate()
+        {
+            for (p, gradient) in self.covariance_gradient(distance_squared).into_iter().enumerate()
+            {
+                gradients[p * nb_inputs + row] = gradient;
+            }
+        }
     }
 
     fn rescale(&mut self, scale: f64) -> bool
@@ -1973,6 +2113,16 @@ impl Kernel for Constant
     fn constant_gradient(&self, gradient: &mut [f64])
     {
         gradient[0] = self.ampl.signum();
+    }
+
+    fn kernel_batch(&self, _x: &[f64], _inputs: &Inputs, covariances: &mut [f64])
+    {
+        covariances.fill(0.);
+    }
+
+    fn gradient_batch(&self, _x: &[f64], _inputs: &Inputs, gradients: &mut [f64])
+    {
+        gradients.fill(0.);
     }
 
     fn rescale(&mut self, scale: f64) -> bool
@@ -2103,6 +2253,51 @@ impl Kernel for Periodic
     fn constant_gradient(&self, gradient: &mut [f64])
     {
         gradient.copy_from_slice(&[0., 0., self.ampl.signum()]);
+    }
+
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        covariances.fill(0.);
+        for (column, a) in x.iter().enumerate()
+        {
+            for (sum, b) in covariances.iter_mut().zip(inputs.column(column))
+            {
+                *sum += (std::f64::consts::PI * (a - b) / self.period).sin().powi(2);
+            }
+        }
+        for covariance in covariances
+        {
+            *covariance = self.ampl.abs() * exp_m1_negative(-2. * *covariance / (self.ls * self.ls));
+        }
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        let nb_inputs = inputs.nrows();
+        gradients.fill(0.);
+        let (gradients_ls, gradients_others) = gradients.split_at_mut(nb_inputs);
+        let (gradients_period, gradients_ampl) = gradients_others.split_at_mut(nb_inputs);
+        for (column, a) in x.iter().enumerate()
+        {
+            for ((sum, sum_period), b) in
+                gradients_ls.iter_mut().zip(gradients_period.iter_mut()).zip(inputs.column(column))
+            {
+                let angle = std::f64::consts::PI * (a - b) / self.period;
+                let (sin, cos) = angle.sin_cos();
+                *sum += sin * sin;
+                *sum_period += angle * sin * cos;
+            }
+        }
+        let ls_squared = self.ls * self.ls;
+        for ((gradient_ls, gradient_period), gradient_ampl) in
+            gradients_ls.iter_mut().zip(gradients_period).zip(gradients_ampl)
+        {
+            let (similarity, similarity_m1) = exp_and_exp_m1(-2. * *gradient_ls / ls_squared);
+            let kernel = self.ampl.abs() * similarity;
+            *gradient_ls *= 4. * kernel / (ls_squared * self.ls);
+            *gradient_period *= 4. * kernel / (ls_squared * self.period);
+            *gradient_ampl = self.ampl.signum() * similarity_m1;
+        }
     }
 
     fn rescale(&mut self, scale: f64) -> bool
@@ -2489,6 +2684,38 @@ impl Default for NeuralNetwork
     }
 }
 
+impl NeuralNetwork
+{
+    /// Computes the kernel from the dot products of the inputs.
+    fn covariance(&self, xy: f64, xx: f64, yy: f64) -> f64
+    {
+        let (bias, weight) = (self.bias.abs(), self.weight.abs());
+        let product = 2. * (bias + weight * xy);
+        let d1 = 1. + 2. * (bias + weight * xx);
+        let d2 = 1. + 2. * (bias + weight * yy);
+        // Rounding errors can give a sine that is slightly above one.
+        let sine = (product / (d1 * d2).sqrt()).clamp(-1., 1.);
+        self.ampl.abs() * std::f64::consts::FRAC_2_PI * sine.asin()
+    }
+
+    /// Computes the derivative of the kernel for each parameter from the dot products of the inputs.
+    fn covariance_gradient(&self, xy: f64, xx: f64, yy: f64) -> [f64; 3]
+    {
+        let (bias, weight) = (self.bias.abs(), self.weight.abs());
+        let product = 2. * (bias + weight * xy);
+        let d1 = 1. + 2. * (bias + weight * xx);
+        let d2 = 1. + 2. * (bias + weight * yy);
+        let norm = (d1 * d2).sqrt();
+        let sine = (product / norm).clamp(-1., 1.);
+        // d(asin(sine)) = d(sine) / sqrt(1 - sine²)
+        let cosine = (1. - sine * sine).max(f64::EPSILON).sqrt();
+        let factor = self.ampl.abs() * std::f64::consts::FRAC_2_PI / (norm * cosine);
+        [self.bias.signum() * factor * (2. - product * (1. / d1 + 1. / d2)),
+         self.weight.signum() * factor * (2. * xy - product * (xx / d1 + yy / d2)),
+         self.ampl.signum() * std::f64::consts::FRAC_2_PI * sine.asin()]
+    }
+}
+
 impl Kernel for NeuralNetwork
 {
     fn nb_parameters(&self) -> usize
@@ -2498,30 +2725,37 @@ impl Kernel for NeuralNetwork
 
     fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        let (bias, weight) = (self.bias.abs(), self.weight.abs());
-        let product = 2. * (bias + weight * dot(x, y));
-        let d1 = 1. + 2. * (bias + weight * dot(x, x));
-        let d2 = 1. + 2. * (bias + weight * dot(y, y));
-        // Rounding errors can give a sine that is slightly above one.
-        let sine = (product / (d1 * d2).sqrt()).clamp(-1., 1.);
-        self.ampl.abs() * std::f64::consts::FRAC_2_PI * sine.asin()
+        self.covariance(dot(x, y), dot(x, x), dot(y, y))
     }
 
     fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        let (bias, weight) = (self.bias.abs(), self.weight.abs());
-        let (xy, xx, yy) = (dot(x, y), dot(x, x), dot(y, y));
-        let product = 2. * (bias + weight * xy);
-        let d1 = 1. + 2. * (bias + weight * xx);
-        let d2 = 1. + 2. * (bias + weight * yy);
-        let norm = (d1 * d2).sqrt();
-        let sine = (product / norm).clamp(-1., 1.);
-        // d(asin(sine)) = d(sine) / sqrt(1 - sine²)
-        let cosine = (1. - sine * sine).max(f64::EPSILON).sqrt();
-        let factor = self.ampl.abs() * std::f64::consts::FRAC_2_PI / (norm * cosine);
-        gradient[0] = self.bias.signum() * factor * (2. - product * (1. / d1 + 1. / d2));
-        gradient[1] = self.weight.signum() * factor * (2. * xy - product * (xx / d1 + yy / d2));
-        gradient[2] = self.ampl.signum() * std::f64::consts::FRAC_2_PI * sine.asin();
+        gradient.copy_from_slice(&self.covariance_gradient(dot(x, y), dot(x, x), dot(y, y)));
+    }
+
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        let xx = dot(x, x);
+        dots(x, inputs, covariances);
+        for (covariance, yy) in covariances.iter_mut().zip(squared_norms(inputs))
+        {
+            *covariance = self.covariance(*covariance, xx, yy);
+        }
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        let nb_inputs = inputs.nrows();
+        let xx = dot(x, x);
+        let mut products = vec![0.; nb_inputs];
+        dots(x, inputs, &mut products);
+        for (row, (xy, yy)) in products.into_iter().zip(squared_norms(inputs)).enumerate()
+        {
+            for (p, gradient) in self.covariance_gradient(xy, xx, yy).into_iter().enumerate()
+            {
+                gradients[p * nb_inputs + row] = gradient;
+            }
+        }
     }
 
     fn rescale(&mut self, scale: f64) -> bool
@@ -2593,6 +2827,19 @@ impl Default for Hamming
     }
 }
 
+/// Counts the dimensions that are different between an input and several others.
+fn count_differences(x: &[f64], inputs: &Inputs, counts: &mut [f64])
+{
+    counts.fill(0.);
+    for (column, a) in x.iter().enumerate()
+    {
+        for (count, b) in counts.iter_mut().zip(inputs.column(column))
+        {
+            *count += if a == b { 0. } else { 1. };
+        }
+    }
+}
+
 /// Counts the dimensions that are different.
 fn nb_differences(x: &[f64], y: &[f64]) -> f64
 {
@@ -2627,6 +2874,28 @@ impl Kernel for Hamming
     fn constant_gradient(&self, gradient: &mut [f64])
     {
         gradient.copy_from_slice(&[0., self.ampl.signum()]);
+    }
+
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        count_differences(x, inputs, covariances);
+        for covariance in covariances
+        {
+            *covariance = self.ampl.abs() * exp_m1_negative(-*covariance / self.ls.abs());
+        }
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        let (gradients_ls, gradients_ampl) = gradients.split_at_mut(inputs.nrows());
+        count_differences(x, inputs, gradients_ls);
+        let factor = self.ls.signum() * self.ampl.abs() / (self.ls * self.ls);
+        for (gradient_ls, gradient_ampl) in gradients_ls.iter_mut().zip(gradients_ampl)
+        {
+            let (similarity, similarity_m1) = exp_and_exp_m1(-*gradient_ls / self.ls.abs());
+            *gradient_ls *= factor * similarity;
+            *gradient_ampl = self.ampl.signum() * similarity_m1;
+        }
     }
 
     fn rescale(&mut self, scale: f64) -> bool
@@ -2973,6 +3242,17 @@ mod tests
     fn batches_match_single_computations()
     {
         check_batch("Linear", Linear::new(0.7));
+        for d in [0., 1., 2., 3., 4., 5.]
+        {
+            check_batch("Polynomial", Polynomial::new(-0.8, 0.6, d));
+        }
+        check_batch("Polynomial", Polynomial::new(0.3, 6., 1.7));
+        check_batch("HyperTan", HyperTan::new(-0.4, 0.3));
+        check_batch("RationalQuadratic", RationalQuadratic::new(1.4, -1.3, 0.7));
+        check_batch("Constant", Constant::new(-0.7));
+        check_batch("Periodic", Periodic::new(-1.3, 1.7, 0.7));
+        check_batch("NeuralNetwork", NeuralNetwork::new(0.6, -1.3, 0.7));
+        check_batch("Hamming", Hamming::new(-1.3, 0.7));
         check_batch("SquaredExp", SquaredExp::new(1.3, -0.7));
         check_batch("Exponential", Exponential::new(1.3, 0.7));
         check_batch("Matern1", Matern1::new(-1.3, 0.7));
