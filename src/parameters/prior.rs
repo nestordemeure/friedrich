@@ -52,7 +52,7 @@ pub trait Prior
     /// It is called after `fit` if the samples have different noises, the most precise ones have the largest weights.
     ///
     /// The weights are strictly positive, only their ratios have a meaning.
-    /// This function is called several times, as the weights also depend on the errors of the prior.
+    /// This function is called more than one time, as the weights also depend on the errors of the prior.
     ///
     /// The default implementation does nothing, which keeps the result of `fit`.
     fn fit_weighted<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
@@ -84,7 +84,7 @@ pub(crate) fn fit_prior<P: Prior, SM: Storage<f64, Dyn, Dyn> + Clone>(prior: &mu
     let noise_variances = sample_noises.map(|sample_noise| noise * noise + sample_noise * sample_noise);
 
     // The error of the prior on a sample is the sum of its noise and of the signal, which is modelled by the kernel.
-    // We start with the errors of the median, which overestimate the signal and thus give similar weights.
+    // We start with the errors of the median, which usually overestimate the signal and thus give cautious weights.
     // More fits would let the prior go through the most precise samples and ignore the others.
     let mut errors = training_outputs.add_scalar(-median(training_outputs));
     for _ in 0..NB_WEIGHTED_FITS
