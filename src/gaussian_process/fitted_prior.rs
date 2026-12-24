@@ -1,7 +1,7 @@
 //! Uncertainty of a fitted prior.
 //!
 //! The weights of the functions of the prior are estimated on the training data, thus they have an error.
-//! See [Gaussian Processes for Machine Learning](https://gaussianprocess.org/gpml/chapters/RW2.pdf), section 2.7.
+//! This is known as [universal kriging](https://en.wikipedia.org/wiki/Kriging#Universal), see [Gaussian Processes for Machine Learning](https://gaussianprocess.org/gpml/chapters/RW2.pdf), section 2.7, for the formulas.
 
 use super::{check_outputs, CholeskyError, GaussianProcess};
 use crate::algebra::OrthonormalBasis;

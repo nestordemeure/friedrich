@@ -92,7 +92,7 @@ pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
     weights: DVector<f64>,
     /// Was the prior fitted on the training data? Its uncertainty is then part of the predictions.
     is_prior_fitted: bool,
-    /// Stored to speed up the predictions.
+    /// Used to compute the uncertainty of the prior, stored to speed up the predictions. `None` if the prior is certain.
     #[cfg_attr(feature = "friedrich_serde", serde(skip_serializing))]
     fitted_prior: Option<FittedPrior>
 }
@@ -296,7 +296,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// gp.set_parameters(gp.prior().clone(), kernel, gp.noise());
     /// ```
     ///
-    /// A new prior is considered to be certain, while the predictions include the uncertainty of a fitted prior.
+    /// If the prior was fitted, the predictions include its uncertainty. A new prior is considered to be certain.
     ///
     /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_set_parameters`].
     pub fn set_parameters(&mut self, prior: PriorType, kernel: KernelType, noise: f64)
@@ -468,7 +468,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     //----------------------------------------------------------------------------------------------
     // LIKELIHOOD
 
-    /// Computes the log likelihood of the current model given the training data.
+    /// Computes the log of the [marginal likelihood](https://en.wikipedia.org/wiki/Marginal_likelihood) of the current model given the training data.
     ///
     /// This quantity can be used for model selection.
     /// Given two models trained on the same data, the one with the highest score is the most likely to have produced the data.
@@ -538,7 +538,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Predicts the variance of the gaussian process for each row of the input.
     /// Its square root can be used as a proxy for the uncertainty of the prediction.
     ///
-    /// This does not include the noise, add `noise²` to get the variance of a new measurement.
+    /// It includes the uncertainty of the prior, if the prior was fitted.
+    /// It does not include the noise, add `noise²` to get the variance of a new measurement.
     pub fn predict_variance<T: Input>(&self, inputs: &T) -> T::OutVector
     {
         // formula, diagonal of : cov(input,input) - cov(input,train)*cov(train,train)^-1*cov(train,input)
@@ -739,7 +740,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         Ok(())
     }
 
-    /// Recomputes the weights, to be called when the outputs or the Cholesky decomposition change.
+    /// Recomputes the values stored to speed up the predictions, to be called when the outputs or the Cholesky decomposition change.
     fn update_weights(&mut self)
     {
         self.weights = self.covmat_cholesky.solve(&self.training_outputs.as_vector());

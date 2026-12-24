@@ -1,11 +1,11 @@
 //! Parameter optimization.
 //!
-//! The fit maximizes the marginal log-likelihood of the parameters (which lets us use all the data without bothering with cross-validation).
+//! The fit maximizes the [marginal log-likelihood](https://en.wikipedia.org/wiki/Marginal_likelihood) of the parameters (which lets us use all the data without bothering with cross-validation).
 //!
 //! If the prior is also fitted, we use the [restricted likelihood](https://en.wikipedia.org/wiki/Restricted_maximum_likelihood), which does not depend on the weights of the prior.
 //! Otherwise the prior would hide a part of the variations of the outputs, and the kernel would underestimate them.
 //!
-//! We use a second order method: the curvature of the likelihood gives the size and the direction of each step.
+//! We use a second order [trust region](https://en.wikipedia.org/wiki/Trust_region) method: the curvature of the likelihood gives the size and the direction of each step.
 //! The exact curvature requires the second derivatives of the kernel.
 //! Instead, we use the *average information* which only requires its gradient, see [Average Information REML](https://doi.org/10.2307/2533274).
 //!

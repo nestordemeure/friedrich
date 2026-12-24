@@ -1,9 +1,9 @@
-//! Orthonormal basis of a set of functions.
+//! Orthonormal basis of the columns of a matrix.
 
 use super::{is_constant, SMatrix};
 use nalgebra::{storage::Storage, DMatrix, DVector, Dyn};
 
-/// An orthonormal basis of the columns of a matrix, without the redundant columns.
+/// An [orthonormal basis](https://en.wikipedia.org/wiki/Orthonormal_basis) of the columns of a matrix, without the redundant columns.
 #[derive(Clone, Debug)]
 pub struct OrthonormalBasis
 {
@@ -15,7 +15,7 @@ pub struct OrthonormalBasis
 
 impl OrthonormalBasis
 {
-    /// Uses a singular value decomposition: matrix = vectors * singular values * transpose(v)
+    /// Uses a [singular value decomposition](https://en.wikipedia.org/wiki/Singular_value_decomposition): matrix = vectors * singular values * transpose(v)
     pub fn new<S: Storage<f64, Dyn, Dyn>>(matrix: &SMatrix<S>) -> Self
     {
         let mut values = matrix.clone_owned();

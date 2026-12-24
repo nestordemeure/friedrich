@@ -12,6 +12,7 @@
 //! let input_dimension = 1;
 //! let gp = GaussianProcess::builder(training_inputs, training_outputs).set_prior(LinearPrior::default(input_dimension))
 //!                                                                     .fit_prior()
+//!                                                                     .fit_kernel()
 //!                                                                     .train();
 //!
 //! // The fitted parameters are public.
@@ -21,7 +22,69 @@
 //! The process is trained on the residual of the prior, a good prior can thus significantly improve the precision of the model.
 //! It can be a constant but also a polynomial or any model of the data.
 //!
-//! User-defined priors should implement the [`Prior`] trait.
+//! The uncertainty of a fitted prior is included in the predictions, a prior that you set yourself is considered to be certain.
+//!
+//! # User-defined priors
+//!
+//! Implement the [`Prior`] trait to define your own prior.
+//! For example, this one is a parabola:
+//!
+//! ```rust
+//! use friedrich::gaussian_process::GaussianProcess;
+//! use friedrich::prior::Prior;
+//! use friedrich::{SMatrix, SVector};
+//! use nalgebra::{storage::Storage, DMatrix, DVector, Dyn, U1};
+//!
+//! /// `a + b*x + c*x²`
+//! struct Parabola
+//! {
+//!     weights: DVector<f64>
+//! }
+//!
+//! impl Prior for Parabola
+//! {
+//!     fn default(_input_dimension: usize) -> Self
+//!     {
+//!         Parabola { weights: DVector::zeros(3) }
+//!     }
+//!
+//!     fn prior<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> DVector<f64>
+//!     {
+//!         self.functions(inputs).unwrap() * &self.weights
+//!     }
+//!
+//!     // The last two methods are optional.
+//!
+//!     /// Uses the method of least squares.
+//!     fn fit<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
+//!                                                                           inputs: &SMatrix<SM>,
+//!                                                                           outputs: &SVector<SV>)
+//!     {
+//!         let functions = self.functions(inputs).unwrap();
+//!         if let Some(cholesky) = functions.tr_mul(&functions).cholesky()
+//!         {
+//!             self.weights = cholesky.solve(&functions.tr_mul(outputs));
+//!         }
+//!     }
+//!
+//!     /// The columns are `1`, `x` and `x²`.
+//!     fn functions<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
+//!     {
+//!         Some(DMatrix::from_fn(inputs.nrows(), 3, |row, i| inputs[(row, 0)].powi(i as i32)))
+//!     }
+//! }
+//!
+//! let training_inputs: Vec<_> = (0..20).map(|i| vec![0.1 * i as f64]).collect();
+//! let training_outputs: Vec<_> = training_inputs.iter().map(|x| 1. + x[0] * x[0] + 0.1 * (9. * x[0]).sin()).collect();
+//! let gp = GaussianProcess::builder(training_inputs, training_outputs).set_prior(<Parabola as Prior>::default(1))
+//!                                                                     .fit_prior()
+//!                                                                     .fit_kernel()
+//!                                                                     .train();
+//!
+//! // The model extrapolates with the parabola.
+//! let prediction = gp.predict(&vec![4.]);
+//! assert!((prediction - 17.).abs() < 1.5);
+//! ```
 
 use crate::algebra::{OrthonormalBasis, SMatrix, SVector};
 use nalgebra::{storage::Storage, DMatrix, DVector, Dyn, U1};
@@ -31,7 +94,7 @@ use nalgebra::{storage::Storage, DMatrix, DVector, Dyn, U1};
 
 /// The Prior trait.
 ///
-/// User-defined priors should implement this trait.
+/// User-defined priors should implement this trait, see the [module](crate::prior) for an example.
 pub trait Prior
 {
     /// Default value for the prior, given the number of columns of the inputs.
@@ -51,6 +114,7 @@ pub trait Prior
     /// Returns the value of each function (`1`, `x` and `x²`), one per column, for each input, one per row.
     ///
     /// The model then uses it to improve the fit and to include the uncertainty of the prior in the predictions.
+    /// This is known as [universal kriging](https://en.wikipedia.org/wiki/Kriging#Universal).
     ///
     /// If the outputs are exactly such a sum, `fit` must find it, which is the case of a least squares fit.
     fn functions<S: Storage<f64, Dyn, Dyn>>(&self, _inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
@@ -87,7 +151,7 @@ impl Prior for ZeroPrior
 /// The Constant prior.
 ///
 /// This prior returns a constant.
-/// It can be fitted to return the mean of the training data, which is weighted if the samples have different known noises.
+/// It can be fitted on the training data, which is known as [ordinary kriging](https://en.wikipedia.org/wiki/Kriging#Ordinary_kriging).
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct ConstantPrior
@@ -125,6 +189,7 @@ impl Prior for ConstantPrior
         self.c = training_outputs.mean();
     }
 
+    /// The only function is `1`.
     fn functions<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
     {
         Some(DMatrix::from_element(inputs.nrows(), 1, 1.))
@@ -136,7 +201,7 @@ impl Prior for ConstantPrior
 /// The Linear prior.
 ///
 /// This prior is a linear function of the inputs.
-/// It can be fitted on the training data.
+/// It can be fitted on the training data, which is known as [universal kriging](https://en.wikipedia.org/wiki/Kriging#Universal).
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct LinearPrior
@@ -171,7 +236,7 @@ impl Prior for LinearPrior
         result
     }
 
-    /// Performs a linear fit to set the value of the prior.
+    /// Sets the prior to the line that is the closest to the training outputs, with the method of [least squares](https://en.wikipedia.org/wiki/Ordinary_least_squares).
     fn fit<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
                                                                           training_inputs: &SMatrix<SM>,
                                                                           training_outputs: &SVector<SV>)
@@ -185,6 +250,7 @@ impl Prior for LinearPrior
         self.weights = weights.remove_row(0);
     }
 
+    /// The functions are `1` and each of the inputs.
     fn functions<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
     {
         Some(inputs.clone_owned().insert_column(0, 1.))
