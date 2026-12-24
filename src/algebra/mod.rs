@@ -169,8 +169,12 @@ pub fn make_cholesky(matrix: DMatrix<f64>,
     Err(CholeskyError)
 }
 
-/// Number of columns that are processed together in the decompositions.
+/// Size of the matrix products in the decompositions.
 const BLOCK_SIZE: usize = 64;
+
+/// Number of columns that are decomposed together.
+/// A larger number increases the rounding errors of matrices that are almost singular.
+const NB_DECOMPOSED_COLUMNS: usize = 16;
 
 /// Computes the Cholesky decomposition of a matrix, block by block, from its lower triangular part.
 /// It is a lot faster than the function of nalgebra for large matrices, as it relies on matrix products.
@@ -182,9 +186,9 @@ fn decompose(mut matrix: DMatrix<f64>) -> Option<Cholesky<f64, Dyn>>
     // l_b = b * transpose(l_a)^-1
     // l_c = cholesky(c - l_b * transpose(l_b))
     let n = matrix.nrows();
-    for start in (0..n).step_by(BLOCK_SIZE)
+    for start in (0..n).step_by(NB_DECOMPOSED_COLUMNS)
     {
-        let size = BLOCK_SIZE.min(n - start);
+        let size = NB_DECOMPOSED_COLUMNS.min(n - start);
         let end = start + size;
         let l_a = matrix.view((start, start), (size, size)).into_owned().cholesky()?.unpack();
         matrix.view_mut((start, start), (size, size)).copy_from(&l_a);
@@ -311,7 +315,7 @@ mod tests
     #[test]
     fn decompose_matches_nalgebra()
     {
-        for n in [0, 1, 2, 64, 65, 128, 150]
+        for n in [0, 1, 2, 16, 17, 80, 81, 150]
         {
             let mut matrix = DMatrix::from_fn(n, n, |i, j| {
                 (-(i as f64 - j as f64).powi(2) / 50.).exp() + if i == j { 0.1 } else { 0. }
