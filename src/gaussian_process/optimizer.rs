@@ -246,9 +246,11 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             self.noise = self.noise.max(minimum);
         }
         // The noises given by the user cannot be raised, a kernel with a variance that is too large for them is rejected.
-        let sample_noise = self.sample_noises.as_ref().map_or(0., |noises| noises.min());
-        let is_noise_known = self.noise == 0. && sample_noise > 0.;
-        let is_too_large = is_noise_known && minimum > sample_noise.max(previous_minimum);
+        // This does not apply to noises that are so small that it would reject a kernel that only covers the outputs.
+        let sample_noise = self.sample_noises.as_ref().map_or(0., |noises| noises.max());
+        let output_deviation = output_variance(&self.training_outputs.as_vector()).sqrt();
+        let is_limited = self.noise == 0. && sample_noise > 1e-5 * output_deviation;
+        let is_too_large = is_limited && minimum > sample_noise.max(previous_minimum);
         let is_trained = self.make_cholesky().map(|cholesky| self.covmat_cholesky = cholesky).is_ok();
         let is_usable = is_trained && !is_too_large && (!was_valid || self.is_covariance_valid());
         let new_likelihood = is_usable.then(|| self.fit_likelihood(basis)).filter(|&l| l > likelihood);

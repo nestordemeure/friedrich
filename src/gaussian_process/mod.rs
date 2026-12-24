@@ -741,6 +741,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     ///
     /// The fit does not modify a noise of zero, and does not change the sign of a parameter (a zero can only increase) unless [`Kernel::can_change_sign`] allows it.
     /// Any other noise stays above a millionth of the standard deviation of the kernel, to limit the rounding errors.
+    /// Inputs that are far from zero, such as timestamps, can thus give a large noise to kernels that are not stationary, such as [`Linear`](crate::kernel::Linear): center them.
     /// It finds a local optimum, which depends on the initial parameters.
     ///
     /// Good default values for `max_iter`, `tolerance` and `max_time` are `100`, `0.01` and `Duration::from_secs(3600)` (one hour).

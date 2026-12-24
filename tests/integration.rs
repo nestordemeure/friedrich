@@ -1999,3 +1999,26 @@ fn fit_converges_when_the_noise_is_minimal()
     gp.fit_parameters(false, true, 100, 0.01, std::time::Duration::from_secs(60));
     assert!(gp.likelihood() - likelihood < 0.1, "from {likelihood} to {}", gp.likelihood());
 }
+
+#[test]
+fn a_precise_sample_does_not_block_the_fit()
+{
+    let signal = |x: f64| 100. * x.sin() + 30. * x;
+    let inputs: Vec<_> = (0..30).map(|i| vec![0.2 * i as f64]).collect();
+    let outputs: Vec<_> = (0..30).map(|i| signal(0.2 * i as f64) + (i as f64 * 7.3).sin()).collect();
+    let length_scale = |first_noise: f64| {
+        let mut noises = [1.; 30];
+        noises[0] = first_noise;
+        let gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_sample_noises(&noises)
+                                                                          .fit_kernel()
+                                                                          .fit_prior()
+                                                                          .train();
+        gp.kernel().ls
+    };
+    let expected = length_scale(1e-2);
+    for noise in [0., 1e-9, 1e-6, 1e-4]
+    {
+        let ls = length_scale(noise);
+        assert!((ls - expected).abs() < 0.1 * expected, "noise {noise}: {ls} instead of {expected}");
+    }
+}
