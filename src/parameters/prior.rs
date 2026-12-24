@@ -24,8 +24,7 @@
 //! User-defined priors should implement the [`Prior`] trait.
 
 use crate::algebra::{is_constant, SMatrix, SVector};
-use nalgebra::DVector;
-use nalgebra::{storage::Storage, Dyn, U1};
+use nalgebra::{storage::Storage, Cholesky, DMatrix, DVector, Dyn, U1};
 
 //---------------------------------------------------------------------------------------
 // TRAIT
@@ -48,103 +47,20 @@ pub trait Prior
     {
     }
 
-    /// Optional, fits the prior with a weight for each sample.
-    /// It is called after `fit` if the samples have different noises, the most precise ones have the largest weights.
+    /// Optional, fits the prior with the covariance matrix of the training outputs, given by its Cholesky decomposition.
+    /// It is called after `fit` and the fit of the kernel, if the samples have different known noises.
     ///
-    /// The weights are strictly positive, only their ratios have a meaning.
-    /// This function is called more than one time, as the weights also depend on the errors of the prior.
+    /// The covariance contains the kernel and the noise of each sample.
+    /// The best prior maximizes the likelihood, it minimizes `transpose(error) * covariance^-1 * error` where `error` is the difference between the outputs and the prior.
+    /// This is known as [generalized least squares](https://en.wikipedia.org/wiki/Generalized_least_squares).
     ///
     /// The default implementation does nothing, which keeps the result of `fit`.
-    fn fit_weighted<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                                   _training_inputs: &SMatrix<SM>,
-                                                                                   _training_outputs: &SVector<SV>,
-                                                                                   _weights: &[f64])
+    fn fit_with_covariance<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                                          _training_inputs: &SMatrix<SM>,
+                                                                                          _training_outputs: &SVector<SV>,
+                                                                                          _covariance: &Cholesky<f64, Dyn>)
     {
     }
-}
-
-//---------------------------------------------------------------------------------------
-// FIT
-
-/// Fits a prior, takes the noise of the samples into account if it is known.
-/// `noise` is the noise that is common to all the samples.
-pub(crate) fn fit_prior<P: Prior, SM: Storage<f64, Dyn, Dyn> + Clone>(prior: &mut P,
-                                                                      training_inputs: &SMatrix<SM>,
-                                                                      training_outputs: &DVector<f64>,
-                                                                      noise: f64,
-                                                                      sample_noises: Option<&DVector<f64>>)
-{
-    prior.fit(training_inputs, training_outputs);
-    let Some(sample_noises) = sample_noises.filter(|noises| noises.iter().any(|&noise| noise != noises[0]))
-    else
-    {
-        // All the samples have the same weight.
-        return;
-    };
-    let noise_variances = sample_noises.map(|sample_noise| noise * noise + sample_noise * sample_noise);
-
-    // The error of the prior on a sample is the sum of its noise and of the signal, which is modelled by the kernel.
-    // We start with the errors of the median, which usually overestimate the signal and thus give cautious weights.
-    // More fits would let the prior go through the most precise samples and ignore the others.
-    let mut errors = training_outputs.add_scalar(-median(training_outputs));
-    for _ in 0..NB_WEIGHTED_FITS
-    {
-        if !errors.iter().all(|error| error.is_finite())
-        {
-            return;
-        }
-        let variance = signal_variance(&errors, &noise_variances);
-        let smallest = variance + noise_variances.min();
-        // The minimum keeps the influence of a sample above the rounding errors.
-        let weights =
-            noise_variances.map(|noise_variance| (smallest / (variance + noise_variance)).max(MIN_WEIGHT));
-        prior.fit_weighted(training_inputs, training_outputs, weights.as_slice());
-        errors = training_outputs - prior.prior(training_inputs);
-    }
-}
-
-/// Number of times that a prior is fitted with weights.
-const NB_WEIGHTED_FITS: usize = 2;
-
-/// Smallest weight of a sample, the largest weight is one.
-const MIN_WEIGHT: f64 = 1e-14;
-
-/// Estimates the variance of the signal such that the errors have the expected size:
-/// the mean of `error² / (variance + noise_variance)` is one.
-fn signal_variance(errors: &DVector<f64>, noise_variances: &DVector<f64>) -> f64
-{
-    // The mean decreases with the variance and is at most one for the largest error.
-    let (mut low, mut high) = (f64::MIN_POSITIVE, errors.amax().powi(2).clamp(f64::MIN_POSITIVE, f64::MAX));
-    for _ in 0..60
-    {
-        let middle = low.sqrt() * high.sqrt();
-        let mean =
-            errors.zip_map(noise_variances, |error, noise| (error / (middle + noise).sqrt()).powi(2)).mean();
-        if mean > 1.
-        {
-            low = middle;
-        }
-        else
-        {
-            high = middle;
-        }
-    }
-    high
-}
-
-/// Computes the median of some values.
-fn median(values: &DVector<f64>) -> f64
-{
-    let mut values = values.as_slice().to_vec();
-    values.sort_by(f64::total_cmp);
-    values[values.len() / 2]
-}
-
-/// Computes a weighted mean.
-fn weighted_mean<S: Storage<f64, Dyn, U1>>(values: &SVector<S>, weights: &[f64]) -> f64
-{
-    let sum: f64 = values.iter().zip(weights).map(|(value, weight)| value * weight).sum();
-    sum / weights.iter().sum::<f64>()
 }
 
 //---------------------------------------------------------------------------------------
@@ -175,7 +91,7 @@ impl Prior for ZeroPrior
 /// The Constant prior.
 ///
 /// This prior returns a constant.
-/// It can be fitted to return the mean of the training data.
+/// It can be fitted to return the mean of the training data, which is weighted if the samples have different known noises.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct ConstantPrior
@@ -213,13 +129,16 @@ impl Prior for ConstantPrior
         self.c = training_outputs.mean();
     }
 
-    /// Sets the prior to the weighted mean of the training outputs.
-    fn fit_weighted<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                           _training_inputs: &SMatrix<SM>,
-                                                                           training_outputs: &SVector<SV>,
-                                                                           weights: &[f64])
+    /// Sets the prior to the mean of the training outputs, weighted by the inverse of their covariance.
+    fn fit_with_covariance<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                                  _training_inputs: &SMatrix<SM>,
+                                                                                  training_outputs: &SVector<SV>,
+                                                                                  covariance: &Cholesky<f64,
+                                                                                            Dyn>)
     {
-        self.c = weighted_mean(training_outputs, weights);
+        // formula: transpose(1) * K^-1 * output / transpose(1) * K^-1 * 1
+        let weights = covariance.solve(&DVector::from_element(training_outputs.nrows(), 1.));
+        self.c = weights.dot(training_outputs) / weights.sum();
     }
 }
 
@@ -249,6 +168,25 @@ impl LinearPrior
     }
 }
 
+/// Centers and scales each column, otherwise a slope can be lost in the rounding errors of large inputs.
+/// Returns the new columns, the means that were subtracted and the scales by which the columns were multiplied.
+fn center_and_scale<S: Storage<f64, Dyn, Dyn>>(inputs: &SMatrix<S>)
+                                               -> (DMatrix<f64>, DVector<f64>, DVector<f64>)
+{
+    let mut inputs = inputs.clone_owned();
+    let means = DVector::from_iterator(inputs.ncols(), inputs.column_iter().map(|column| column.mean()));
+    let mut scales = DVector::zeros(inputs.ncols());
+    for (i, mut column) in inputs.column_iter_mut().enumerate()
+    {
+        let is_constant = is_constant(&column);
+        column.add_scalar_mut(-means[i]);
+        // A constant column has no influence, only its rounding errors are left.
+        scales[i] = if is_constant { 0. } else { 1. / column.norm() };
+        column.scale_mut(scales[i]);
+    }
+    (inputs, means, scales)
+}
+
 impl Prior for LinearPrior
 {
     fn default(input_dimension: usize) -> Self
@@ -268,34 +206,9 @@ impl Prior for LinearPrior
                                                                           training_inputs: &SMatrix<SM>,
                                                                           training_outputs: &SVector<SV>)
     {
-        self.fit_weighted(training_inputs, training_outputs, &vec![1.; training_inputs.nrows()])
-    }
+        let (inputs, means, scales) = center_and_scale(training_inputs);
 
-    /// Performs a weighted linear fit to set the value of the prior.
-    fn fit_weighted<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                                   training_inputs: &SMatrix<SM>,
-                                                                                   training_outputs: &SVector<SV>,
-                                                                                   weights: &[f64])
-    {
-        // Multiplying the rows by the square roots of the weights gives an ordinary linear fit.
-        let weight_roots = DVector::from_iterator(weights.len(), weights.iter().map(|weight| weight.sqrt()));
-        // Centers and scales the inputs, otherwise a slope can be lost in the rounding errors of large inputs.
-        let mut inputs = training_inputs.clone_owned();
-        let means = DVector::from_iterator(inputs.ncols(),
-                                           inputs.column_iter()
-                                                 .map(|column| weighted_mean(&column, weights)));
-        let mut scales = DVector::zeros(inputs.ncols());
-        for (i, mut column) in inputs.column_iter_mut().enumerate()
-        {
-            let is_constant = is_constant(&column);
-            column.add_scalar_mut(-means[i]);
-            column.component_mul_assign(&weight_roots);
-            // A constant column has no influence, only its rounding errors are left.
-            scales[i] = if is_constant { 0. } else { 1. / column.norm() };
-            column.scale_mut(scales[i]);
-        }
-
-        let mean_output = weighted_mean(training_outputs, weights);
+        let mean_output = training_outputs.mean();
         self.weights = DVector::zeros(inputs.ncols());
         if !(mean_output.is_finite() && inputs.iter().all(|x| x.is_finite()))
         {
@@ -309,7 +222,7 @@ impl Prior for LinearPrior
             let svd = inputs.svd(true, true);
             // Ignores the directions in which the inputs do not vary.
             let epsilon = 1e-12 * svd.singular_values.max();
-            let outputs = training_outputs.add_scalar(-mean_output).component_mul(&weight_roots);
+            let outputs = training_outputs.add_scalar(-mean_output);
             let weights = svd.solve(&outputs, epsilon).expect("Linear prior fit : solve failed.");
             self.weights = weights.component_mul(&scales);
         }
@@ -317,5 +230,35 @@ impl Prior for LinearPrior
 
         // TODO This could use a faster QR decomposition, but nalgebra cannot solve non-square systems with it
         //  (https://github.com/dimforge/nalgebra/issues/672).
+    }
+    /// Performs a generalized linear fit to set the value of the prior.
+    fn fit_with_covariance<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                                          training_inputs: &SMatrix<SM>,
+                                                                                          training_outputs: &SVector<SV>,
+                                                                                          covariance: &Cholesky<f64, Dyn>)
+    {
+        let (inputs, means, scales) = center_and_scale(training_inputs);
+        // The first column is the constant term, with the same norm as the others.
+        let scale = 1. / (inputs.nrows() as f64).sqrt();
+        let inputs = inputs.insert_column(0, scale);
+
+        // The errors are independent, with the same variance, once multiplied by l^-1 where covariance = l * transpose(l)
+        let l = covariance.l_dirty();
+        let solve = "The covariance matrix is singular.";
+        let inputs = l.solve_lower_triangular(&inputs).expect(solve);
+        let outputs = l.solve_lower_triangular(training_outputs).expect(solve);
+        if !(outputs.iter().all(|y| y.is_finite()) && inputs.iter().all(|x| x.is_finite()))
+        {
+            // The SVD does not support these values, the model will report an error.
+            self.intercept = f64::NAN;
+            return;
+        }
+
+        // Ignores the directions in which the inputs do not vary.
+        let svd = inputs.svd(true, true);
+        let epsilon = 1e-12 * svd.singular_values.max();
+        let weights = svd.solve(&outputs, epsilon).expect("Linear prior fit : solve failed.");
+        self.weights = weights.rows(1, scales.nrows()).component_mul(&scales);
+        self.intercept = weights[0] * scale - self.weights.dot(&means);
     }
 }

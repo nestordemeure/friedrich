@@ -2,7 +2,7 @@ use super::{check_sample_noises, CholeskyError, GaussianProcess};
 use crate::algebra::output_variance;
 use crate::conversion::Input;
 use crate::parameters::kernel::Kernel;
-use crate::parameters::prior::{fit_prior, Prior};
+use crate::parameters::prior::Prior;
 use chrono::Duration;
 use nalgebra::{DMatrix, DVector};
 
@@ -139,7 +139,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     ///     .train();
     /// ```
     ///
-    /// These values are not modified by the fit, which gives more weight to the most precise samples.
+    /// These values are not modified by the fit.
+    /// If they are different, the fit of the prior gives more weight to the most precise samples.
+    ///
+    /// Avoid a noise that is computed from the measured value of its own sample, such as 10% of the output:
+    /// the outputs that are too low by chance then look more precise, which biases the model towards low values.
+    ///
     /// By default, there is no other noise. Use [`GaussianProcessBuilder::set_noise`] to add one that is common to all samples and can be fitted.
     pub fn set_sample_noises(self, sample_noises: &[f64]) -> Self
     {
@@ -211,11 +216,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
         // TODO how to detect if values have been entered by the user meaning that he does not want an heuristic ?
         if self.should_fit_prior
         {
-            fit_prior(&mut self.prior,
-                      &self.training_inputs,
-                      &self.training_outputs,
-                      self.noise.unwrap_or(0.),
-                      self.sample_noises.as_ref());
+            self.prior.fit(&self.training_inputs, &self.training_outputs);
         }
         // The kernel and the noise model what is left by the prior, unless it only contains rounding errors.
         let residuals = &self.training_outputs - self.prior.prior(&self.training_inputs);
@@ -251,6 +252,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
 
         // Fits the kernel, if requested, on the training data. The prior is already fitted.
         gp.try_fit_parameters(false, self.should_fit_kernel, self.max_iter, self.tolerance, self.max_time)?;
+        if self.should_fit_prior
+        {
+            gp.fit_prior_with_covariance()?;
+        }
 
         Ok(gp)
     }

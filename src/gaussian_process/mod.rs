@@ -648,6 +648,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     ///
     /// The noise and the kernel parameters are fitted by maximizing the [likelihood](GaussianProcess::likelihood), which never decreases.
     /// The prior is fitted before them, with its own method.
+    /// If the samples have different known noises, it is then improved with the covariance of the samples.
     /// The fit runs for a maximum of `max_iter` iterations and stops prematurely if the next one should improve the log-likelihood by less than `tolerance`
     /// or if it runs for more than `max_time`, which is checked between iterations.
     /// It also stops if it cannot find better parameters.
@@ -687,11 +688,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             // Gets the original data back in order to update the prior.
             let training_outputs =
                 self.training_outputs.as_vector() + self.prior.prior(&self.training_inputs.as_matrix());
-            prior::fit_prior(&mut self.prior,
-                             &self.training_inputs.as_matrix(),
-                             &training_outputs,
-                             self.noise,
-                             self.sample_noises.as_ref());
+            self.prior.fit(&self.training_inputs.as_matrix(), &training_outputs);
             let training_outputs = training_outputs - self.prior.prior(&self.training_inputs.as_matrix());
             check_outputs(&training_outputs)?;
             self.training_outputs.assign(&training_outputs);
@@ -702,7 +699,31 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let result =
             if fit_kernel { self.optimize_parameters(max_iter, tolerance, max_time) } else { Ok(()) };
         self.update_weights();
-        result
+        result?;
+        if fit_prior
+        {
+            self.fit_prior_with_covariance()?;
+        }
+        Ok(())
+    }
+
+    /// Improves the prior with the covariance of the samples, if they have different known noises.
+    fn fit_prior_with_covariance(&mut self) -> Result<(), CholeskyError>
+    {
+        let has_different_noises =
+            self.sample_noises.as_ref().is_some_and(|noises| noises.iter().any(|&noise| noise != noises[0]));
+        if !has_different_noises
+        {
+            return Ok(());
+        }
+        let inputs = self.training_inputs.as_matrix();
+        let outputs = self.training_outputs.as_vector() + self.prior.prior(&inputs);
+        self.prior.fit_with_covariance(&inputs, &outputs, &self.covmat_cholesky);
+        let outputs = outputs - self.prior.prior(&inputs);
+        check_outputs(&outputs)?;
+        self.training_outputs.assign(&outputs);
+        self.update_weights();
+        Ok(())
     }
 
     /// Recomputes the weights, to be called when the outputs or the Cholesky decomposition change.
