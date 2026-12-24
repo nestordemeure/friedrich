@@ -830,16 +830,16 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             for (row, y) in inputs.row_iter().enumerate().skip(col)
             {
                 let covariance = self.kernel.kernel(&x, &y);
-                residuals[row] = residuals[row].clone() + (-covariance, weights[col]);
+                residuals[row] = residuals[row] + (-covariance, weights[col]);
                 if row != col
                 {
                     // This coefficient is present two times, as the matrix is symmetric.
-                    residuals[col] = residuals[col].clone() + (-covariance, weights[row]);
+                    residuals[col] = residuals[col] + (-covariance, weights[row]);
                 }
             }
             // The sum of the noise and the variance would be rounded.
             let noise = noise_variance(self.noise, &self.sample_noises, col);
-            residuals[col] = residuals[col].clone() + (-noise, weights[col]);
+            residuals[col] = residuals[col] + (-noise, weights[col]);
         }
         let residuals = DVector::from_iterator(weights.nrows(), residuals.into_iter().map(|r| r.dot()));
 
