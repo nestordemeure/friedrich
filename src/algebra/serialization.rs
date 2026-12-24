@@ -86,6 +86,7 @@ pub fn serialize_sample_noises<S: Serializer>(sample_noises: &Option<DVector<f64
 }
 
 /// Deserializes a boolean that is the last value of a file, it is false in the older files that do not have it.
+/// For a binary file, this requires that nothing follows the model.
 pub fn deserialize_last_flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error>
 {
     Ok(bool::deserialize(deserializer).unwrap_or(false))

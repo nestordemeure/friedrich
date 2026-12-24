@@ -22,18 +22,19 @@
 //! The process is trained on the residual of the prior, a good prior can thus significantly improve the precision of the model.
 //! It can be a constant but also a polynomial or any model of the data.
 //!
-//! The uncertainty of a fitted prior is included in the predictions, a prior that you set yourself is considered to be certain.
+//! The predictions include the uncertainty of a fitted prior, a prior that you set yourself is considered to be certain.
 //!
 //! # User-defined priors
 //!
 //! Implement the [`Prior`] trait to define your own prior.
-//! For example, this one is a parabola:
+//! If it is a weighted sum of functions, list the functions and the model will find the best weights.
+//! For example, this prior is a parabola:
 //!
 //! ```rust
 //! use friedrich::gaussian_process::GaussianProcess;
 //! use friedrich::prior::Prior;
-//! use friedrich::{SMatrix, SVector};
-//! use nalgebra::{storage::Storage, DMatrix, DVector, Dyn, U1};
+//! use friedrich::SMatrix;
+//! use nalgebra::{storage::Storage, DMatrix, DVector, Dyn};
 //!
 //! /// `a + b*x + c*x²`
 //! struct Parabola
@@ -53,24 +54,15 @@
 //!         self.functions(inputs).unwrap() * &self.weights
 //!     }
 //!
-//!     // The last two methods are optional.
-//!
-//!     /// Uses the method of least squares.
-//!     fn fit<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
-//!                                                                           inputs: &SMatrix<SM>,
-//!                                                                           outputs: &SVector<SV>)
-//!     {
-//!         let functions = self.functions(inputs).unwrap();
-//!         if let Some(cholesky) = functions.tr_mul(&functions).cholesky()
-//!         {
-//!             self.weights = cholesky.solve(&functions.tr_mul(outputs));
-//!         }
-//!     }
-//!
 //!     /// The columns are `1`, `x` and `x²`.
 //!     fn functions<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
 //!     {
 //!         Some(DMatrix::from_fn(inputs.nrows(), 3, |row, i| inputs[(row, 0)].powi(i as i32)))
+//!     }
+//!
+//!     fn set_weights(&mut self, weights: &DVector<f64>)
+//!     {
+//!         self.weights.copy_from(weights);
 //!     }
 //! }
 //!
@@ -103,23 +95,38 @@ pub trait Prior
     /// Takes a matrix with one input per row and returns one output per input.
     fn prior<S: Storage<f64, Dyn, Dyn>>(&self, input: &SMatrix<S>) -> DVector<f64>;
 
-    /// Optional, fits the prior on the training data.
-    fn fit<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                          _training_inputs: &SMatrix<SM>,
-                                                                          _training_outputs: &SVector<SV>)
-    {
-    }
-
-    /// Optional, implement it if `fit` finds the best weights for a sum of functions (such as `a + b*x + c*x²`).
+    /// Optional, for a prior that is a weighted sum of functions (such as `a + b*x + c*x²`).
     /// Returns the value of each function (`1`, `x` and `x²`), one per column, for each input, one per row.
     ///
-    /// The model then uses it to improve the fit and to include the uncertainty of the prior in the predictions.
+    /// The model can then fit the weights and include their uncertainty in the predictions.
     /// This is known as [universal kriging](https://en.wikipedia.org/wiki/Kriging#Universal).
     ///
-    /// If the outputs are exactly such a sum, `fit` must find it, which is the case of a least squares fit.
+    /// If you implement it, also implement [`Prior::set_weights`]. The prior must be equal to `functions * weights`.
     fn functions<S: Storage<f64, Dyn, Dyn>>(&self, _inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
     {
         None
+    }
+
+    /// Sets the weight of each of the [functions](Prior::functions).
+    fn set_weights(&mut self, _weights: &DVector<f64>)
+    {
+        unimplemented!("A prior that implements `functions` should also implement `set_weights`.")
+    }
+
+    /// Fits the prior on the training data.
+    ///
+    /// By default, it finds the weights of the [functions](Prior::functions) with the method of [least squares](https://en.wikipedia.org/wiki/Ordinary_least_squares), or does nothing if there are none.
+    /// Only implement it for a prior that is not a weighted sum of functions, its uncertainty is then not included in the predictions.
+    fn fit<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                          training_inputs: &SMatrix<SM>,
+                                                                          training_outputs: &SVector<SV>)
+    {
+        if let Some(functions) = self.functions(training_inputs)
+        {
+            let OrthonormalBasis { vectors, transformation } = OrthonormalBasis::new(&functions);
+            // The vectors are orthogonal, thus their coefficients are independent.
+            self.set_weights(&(transformation * vectors.tr_mul(training_outputs)));
+        }
     }
 }
 
@@ -181,18 +188,15 @@ impl Prior for ConstantPrior
         DVector::from_element(input.nrows(), self.c)
     }
 
-    /// Sets the prior to the mean of the training outputs.
-    fn fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                  _training_inputs: &SMatrix<SM>,
-                                                                  training_outputs: &SVector<SV>)
-    {
-        self.c = training_outputs.mean();
-    }
-
     /// The only function is `1`.
     fn functions<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
     {
         Some(DMatrix::from_element(inputs.nrows(), 1, 1.))
+    }
+
+    fn set_weights(&mut self, weights: &DVector<f64>)
+    {
+        self.c = weights[0];
     }
 }
 
@@ -202,6 +206,8 @@ impl Prior for ConstantPrior
 ///
 /// This prior is a linear function of the inputs.
 /// It can be fitted on the training data, which is known as [universal kriging](https://en.wikipedia.org/wiki/Kriging#Universal).
+///
+/// If some inputs are linked in the training data (such as two inputs whose sum is constant), nothing is known about the inputs that break the link and the uncertainty does not reflect it.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct LinearPrior
@@ -236,23 +242,15 @@ impl Prior for LinearPrior
         result
     }
 
-    /// Sets the prior to the line that is the closest to the training outputs, with the method of [least squares](https://en.wikipedia.org/wiki/Ordinary_least_squares).
-    fn fit<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                          training_inputs: &SMatrix<SM>,
-                                                                          training_outputs: &SVector<SV>)
-    {
-        let functions = training_inputs.clone_owned().insert_column(0, 1.);
-        let OrthonormalBasis { vectors, transformation } = OrthonormalBasis::new(&functions);
-        let mean = training_outputs.mean();
-        // The vectors are orthogonal, thus their coefficients are independent.
-        let weights = transformation * vectors.tr_mul(&training_outputs.add_scalar(-mean));
-        self.intercept = mean + weights[0];
-        self.weights = weights.remove_row(0);
-    }
-
     /// The functions are `1` and each of the inputs.
     fn functions<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
     {
         Some(inputs.clone_owned().insert_column(0, 1.))
+    }
+
+    fn set_weights(&mut self, weights: &DVector<f64>)
+    {
+        self.intercept = weights[0];
+        self.weights = weights.rows(1, weights.nrows() - 1).into_owned();
     }
 }

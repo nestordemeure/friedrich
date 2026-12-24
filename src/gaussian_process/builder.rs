@@ -254,13 +254,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
                                                          self.training_outputs)?;
 
         gp.is_prior_fitted = self.should_fit_prior;
-        // Fits the kernel, if requested, on the training data. The prior is already fitted.
+        // Fits the kernel, if requested, then updates the weights of the prior.
         gp.try_fit_parameters(false, self.should_fit_kernel, self.max_iter, self.tolerance, self.max_time)?;
-        if self.should_fit_prior
-        {
-            gp.refine_prior()?;
-        }
-
         Ok(gp)
     }
 }

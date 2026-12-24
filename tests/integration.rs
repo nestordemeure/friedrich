@@ -1361,11 +1361,9 @@ fn uncertainty_of_a_fitted_prior_is_in_the_predictions()
 
     // Far from the data, the two outputs share the error on the prior.
     assert!(variances[2] > 1.3 && covariance[(2, 3)] > 0.6 * 1.3 / 2.);
-    // It is kept if only the kernel changes, but a prior that is chosen by the user is certain.
+    // A prior that is chosen by the user is certain.
     let mut known = gp.clone();
     known.set_parameters(gp.prior().clone(), *gp.kernel(), gp.noise());
-    assert_eq!(known.predict_variance(&new_inputs), variances);
-    known.set_parameters(friedrich::prior::ConstantPrior::new(0.5), *gp.kernel(), gp.noise());
     assert!((known.predict_variance(&vec![50.]) - 1.3).abs() < 1e-9);
 }
 
@@ -1582,4 +1580,82 @@ fn linear_prior_supports_more_columns_than_samples()
     // The smallest weights that explain the outputs.
     assert!(prior.weights.norm() < 1., "{}", prior.weights.norm());
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+#[test]
+fn fitted_prior_follows_the_samples_and_the_kernel()
+{
+    use friedrich::kernel::SquaredExp;
+    use friedrich::prior::{LinearPrior, Prior};
+    let (inputs, outputs) = make_noisy_sine();
+    let kernel = SquaredExp::new(0.8, 1.3);
+    let train = |nb_samples: usize, kernel| {
+        GaussianProcess::builder(inputs[..nb_samples].to_vec(), outputs[..nb_samples].to_vec())
+            .set_kernel(kernel)
+            .set_noise(0.3)
+            .set_prior(LinearPrior::default(1))
+            .fit_prior()
+            .train()
+    };
+    let expected = train(40, kernel);
+
+    // One sample does not give the slope, which is a redundant function until there are more samples.
+    for nb_samples in [1, 2, 10]
+    {
+        let mut gp = train(nb_samples, kernel);
+        gp.add_samples(&inputs[nb_samples..].to_vec(), &outputs[nb_samples..].to_vec());
+        check_same_predictions(&gp, &expected);
+    }
+
+    let mut gp = train(40, SquaredExp::new(0.1, 5.));
+    gp.set_kernel(kernel);
+    check_same_predictions(&gp, &expected);
+
+    let mut gp = train(40, kernel);
+    gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+    let mut refitted = gp.clone();
+    refitted.fit_parameters(true, false, 100, 0.01, chrono::Duration::seconds(60));
+    check_same_predictions(&gp, &refitted);
+}
+
+fn check_same_predictions(gp: &GaussianProcess<friedrich::kernel::SquaredExp, friedrich::prior::LinearPrior>,
+                          expected: &GaussianProcess<friedrich::kernel::SquaredExp,
+                                           friedrich::prior::LinearPrior>)
+{
+    for x in [0.3, 5., 100.]
+    {
+        let (mean, variance): (f64, f64) = gp.predict_mean_variance(&vec![x]);
+        let (expected_mean, expected_variance) = expected.predict_mean_variance(&vec![x]);
+        assert!((mean - expected_mean).abs() < 1e-9 * (1. + expected_mean.abs()),
+                "{x}: {mean} {expected_mean}");
+        assert!((variance - expected_variance).abs() < 1e-9 * (1. + expected_variance),
+                "{x}: {variance} {expected_variance}");
+    }
+}
+
+#[test]
+fn kernel_that_overlaps_the_prior_is_fitted()
+{
+    use friedrich::kernel::Linear;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    // The constant of the kernel has no influence, as the prior already contains it.
+    for seed in 0..300
+    {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let inputs: Vec<_> = (0..10).map(|_| vec![rng.random_range(-1.0..1.0)]).collect();
+        let outputs: Vec<_> = inputs.iter().map(|x| 1. + 2. * x[0] + rng.random_range(-0.1..0.1)).collect();
+        for sample_noises in [None, Some([0.1; 10])]
+        {
+            let builder =
+                GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(Linear::default())
+                                                                         .fit_kernel()
+                                                                         .fit_prior();
+            let result = match sample_noises
+            {
+                Some(noises) => builder.set_sample_noises(&noises).try_train(),
+                None => builder.set_noise(0.).try_train()
+            };
+            assert!(result.is_ok(), "seed {seed}");
+        }
+    }
 }

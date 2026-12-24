@@ -82,17 +82,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         // The restricted likelihood has the same formulas, with K^-1 - u * transpose(u) instead of K^-1.
         let mut cov_inv = inverse_cholesky(&self.covmat_cholesky);
         let mut alpha = self.covmat_cholesky.solve(&self.training_outputs.as_vector());
-        let u = basis.map(|basis| {
-                         let q = self.make_fitted_prior(basis).q;
-                         self.covmat_cholesky
-                             .l_dirty()
-                             .tr_solve_lower_triangular(&q)
-                             .expect("The covariance matrix is singular.")
-                     });
-        if let Some(u) = &u
+        let q = basis.map(|basis| self.make_fitted_prior(basis).q);
+        if let Some(q) = &q
         {
-            cov_inv.gemm(-1., u, &u.transpose(), 1.);
-            alpha -= u * u.tr_mul(&self.training_outputs.as_vector());
+            let l = self.covmat_cholesky.l_dirty();
+            let u = l.tr_solve_lower_triangular(q).expect("The covariance matrix is singular.");
+            cov_inv.gemm(-1., &u, &u.transpose(), 1.);
+            alpha -= &u * u.tr_mul(&self.training_outputs.as_vector());
         }
         // Derivative of each parameter for its step.
         let mut scales: Vec<_> =
@@ -141,12 +137,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             }
         }
 
-        let mut solved_products = self.covmat_cholesky.solve(&products);
-        if let Some(u) = &u
+        // The product of a matrix and its transpose is never negative, even with rounding errors.
+        let mut whitened_products = self.solve_l(&products);
+        if let Some(q) = &q
         {
-            solved_products -= u * u.tr_mul(&products);
+            whitened_products -= q * q.tr_mul(&whitened_products);
         }
-        let mut curvature = products.tr_mul(&solved_products) / 2.;
+        let mut curvature = whitened_products.tr_mul(&whitened_products) / 2.;
 
         // The curvature gives the scale of the parameters that are not in log-scale.
         for (p, &parameter) in parameters.iter().enumerate()
