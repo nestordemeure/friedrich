@@ -226,9 +226,26 @@ fn is_well_conditioned(cholesky: &Cholesky<f64, Dyn>, variances: &DVector<f64>, 
 /// It is a lot faster than the function of nalgebra for large matrices, as it relies on matrix products.
 pub fn inverse_cholesky(cholesky: &Cholesky<f64, Dyn>) -> DMatrix<f64>
 {
+    // formula: transpose(l^-1) * l^-1, as a sum over blocks of rows of l^-1
     let l_inv = inverse_lower_triangular(&cholesky.l());
-    // `tr_mul` is slower than a product for large matrices.
-    l_inv.transpose() * &l_inv
+    let n = l_inv.nrows();
+    let mut inverse = DMatrix::zeros(n, n);
+    for start in (0..n).step_by(BLOCK_SIZE)
+    {
+        // The values after the diagonal are zeros.
+        let end = (start + BLOCK_SIZE).min(n);
+        let rows = l_inv.view((start, 0), (end - start, end)).into_owned();
+        let rows_transposed = rows.transpose();
+        // Only computes the lower triangular part of the inverse.
+        for col in (0..end).step_by(BLOCK_SIZE)
+        {
+            let nb_cols = BLOCK_SIZE.min(end - col);
+            inverse.view_mut((col, col), (end - col, nb_cols))
+                   .gemm(1., &rows_transposed.rows(col, end - col), &rows.columns(col, nb_cols), 1.);
+        }
+    }
+    inverse.fill_upper_triangle_with_lower_triangle();
+    inverse
 }
 
 /// Computes the inverse of a lower triangular matrix, block by block.

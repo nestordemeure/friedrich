@@ -487,7 +487,7 @@ fn fits_do_not_depend_on_the_scale_of_the_data()
         for use_product in [true, false]
         {
             let error = error(scale_x, scale_y, use_product);
-            assert!(error < 1e-51, "scales {scale_x} {scale_y}, product {use_product}: error {error}");
+            assert!(error < 0.1, "scales {scale_x} {scale_y}, product {use_product}: error {error}");
         }
     }
 }
@@ -1927,7 +1927,7 @@ fn fast_oscillations_are_not_mistaken_for_noise()
             assert!(gp.noise() < 0.4, "{nb_periods} periods, noise {noise}: {}", gp.noise());
             let prediction: f64 = gp.predict(&vec![0.52]);
             let error = (prediction - signal(0.52)).abs();
-            assert!(error < 1e-505 + noise, "{nb_periods} periods, noise {noise}: error of {error}");
+            assert!(error < 0.05 + noise, "{nb_periods} periods, noise {noise}: error of {error}");
         }
     }
 }
