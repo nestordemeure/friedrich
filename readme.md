@@ -103,10 +103,6 @@ Input | Output | Description
 
 Implement the [Input trait](https://docs.rs/friedrich/latest/friedrich/trait.Input.html) to add your own pairs.
 
-## TODO
-
-- Replace our Jacobi decomposition (`orthogonalize_columns`, in `src/parameters/prior.rs`) with the singular value decomposition of nalgebra, once a published version includes a fix for its [wrong results](https://github.com/dimforge/nalgebra/issues/1650). Three fixes are under review: [#1651](https://github.com/dimforge/nalgebra/pull/1651), [#1638](https://github.com/dimforge/nalgebra/pull/1638) and [#1590](https://github.com/dimforge/nalgebra/pull/1590).
-
 ## Why call it Friedrich?
 
 Gaussian Processes are named after the [Gaussian distribution](https://en.wikipedia.org/wiki/Gaussian_function) which is itself named after [Carl Friedrich Gauss](https://en.wikipedia.org/wiki/Carl_Friedrich_Gauss).
