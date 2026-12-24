@@ -42,7 +42,7 @@
 
 use accurate::dot::{traits::DotAccumulator, Dot2};
 use crate::algebra::{add_rows_cholesky_cov_matrix, subtract_product, compensated_dot, make_cholesky_cov_matrix,
-                 make_covariance_matrix, EMatrix, EVector};
+                 EMatrix, EVector, Reduction};
 pub use crate::algebra::CholeskyError;
 use crate::conversion::Input;
 use crate::parameters::{kernel, kernel::Kernel, prior, prior::Prior};
@@ -560,6 +560,35 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             .expect("The covariance matrix is singular.")
     }
 
+    /// Returns the first step of the decomposition of the training covariance.
+    fn reduction(&self) -> Reduction<'_, KernelType>
+    {
+        Reduction::new(&self.kernel,
+                       &self.training_inputs.as_matrix(),
+                       noise_variance(self.noise, &self.sample_noises, 0))
+    }
+
+    /// Computes `l^-1 * cov(train,input)` from the output of `Reduction::covariance`.
+    fn solve_covariance(&self, mut covariance: DMatrix<f64>) -> DMatrix<f64>
+    {
+        assert!(self.reduction().solve(self.covmat_cholesky.l_dirty(), &mut covariance),
+                "The covariance matrix is singular.");
+        covariance
+    }
+
+    /// Computes `cov(input,input) - cov(input,train) * cov(train,train)^-1 * cov(train,input)`, without the uncertainty of the prior.
+    /// Also returns the variances from which the product was subtracted.
+    fn covariance_from_kl(&self, inputs: &DMatrix<f64>, kl: &DMatrix<f64>) -> (DMatrix<f64>, DVector<f64>)
+    {
+        let reduction = self.reduction();
+        let (mut covariance, _) = reduction.symmetric(inputs);
+        covariance.fill_upper_triangle_with_lower_triangle();
+        let variances = covariance.diagonal();
+        let start = reduction.nb_steps();
+        subtract_product(&mut covariance, &kl.rows(start, kl.nrows() - start).into_owned());
+        (covariance, variances)
+    }
+
     /// Converts inputs and checks their number of columns.
     fn convert_inputs<T: Input>(&self, inputs: &T) -> DMatrix<f64>
     {
@@ -583,8 +612,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         let inputs = self.convert_inputs(inputs);
 
-        let cov_train_inputs =
-            make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
+        let cov_train_inputs = self.reduction().covariance(&self.training_inputs.as_matrix(), &inputs);
 
         T::from_dvector(&self.mean_from_covariance(&inputs, &cov_train_inputs))
     }
@@ -601,11 +629,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let inputs = self.convert_inputs(inputs);
 
         // compute the covariances
-        let cov_train_inputs =
-            make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
+        let cov_train_inputs = self.reduction().covariance(&self.training_inputs.as_matrix(), &inputs);
 
         // solve linear system
-        let kl = self.solve_l(&cov_train_inputs);
+        let kl = self.solve_covariance(cov_train_inputs.clone());
 
         T::from_dvector(&self.variances_from_kl(&inputs, &kl))
     }
@@ -613,11 +640,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Computes the diagonal of `cov(input,input) - transpose(kl) * kl`, which is never negative, and adds the uncertainty of the prior.
     fn variances_from_kl(&self, inputs: &DMatrix<f64>, kl: &DMatrix<f64>) -> DVector<f64>
     {
-        let variances = inputs.row_iter()
-                              .zip(kl.column_iter())
-                              .map(|(row, col)| -compensated_dot(-self.kernel.kernel(&row, &row), &col, &col))
-                              // Rounding errors can give a negative value, a NaN is kept.
-                              .map(|variance| if variance <= 0. { 0. } else { variance });
+        let reduction = self.reduction();
+        let start = reduction.nb_steps();
+        let own_variances = reduction.variances(inputs);
+        let rest = kl.rows(start, kl.nrows() - start);
+        let variances = own_variances.iter()
+                                     .zip(rest.column_iter())
+                                     .map(|(&variance, col)| -compensated_dot(-variance, &col, &col))
+                                     // Rounding errors can give a negative value, a NaN is kept.
+                                     .map(|variance| if variance <= 0. { 0. } else { variance });
         let mut variances = DVector::from_iterator(inputs.nrows(), variances);
         if let Some(deviations) = self.prior_deviations(inputs, kl)
         {
@@ -657,9 +688,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         let inputs = self.convert_inputs(inputs);
 
-        let cov_train_inputs =
-            make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
-        let kl = self.solve_l(&cov_train_inputs);
+        let cov_train_inputs = self.reduction().covariance(&self.training_inputs.as_matrix(), &inputs);
+        let kl = self.solve_covariance(cov_train_inputs.clone());
 
         let mean = T::from_dvector(&self.mean_from_covariance(&inputs, &cov_train_inputs));
         let variance = T::from_dvector(&self.variances_from_kl(&inputs, &kl));
@@ -676,15 +706,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let inputs = self.convert_inputs(inputs);
 
         // compute the covariances
-        let cov_train_inputs =
-            make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
-        let mut cov_inputs_inputs = make_covariance_matrix(&inputs, &inputs, &self.kernel);
+        let cov_train_inputs = self.reduction().covariance(&self.training_inputs.as_matrix(), &inputs);
 
         // solve linear system
-        let kl = self.solve_l(&cov_train_inputs);
+        let kl = self.solve_covariance(cov_train_inputs.clone());
 
         // cov_inputs_inputs - (kl.transpose() * kl)
-        subtract_product(&mut cov_inputs_inputs, &kl);
+        let (mut cov_inputs_inputs, _) = self.covariance_from_kl(&inputs, &kl);
         if let Some(deviations) = self.prior_deviations(&inputs, &kl)
         {
             cov_inputs_inputs.gemm_tr(1f64, &deviations, &deviations, 1f64);
@@ -713,18 +741,17 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         let inputs = self.convert_inputs(inputs);
 
-        let cov_train_inputs =
-            make_covariance_matrix(&self.training_inputs.as_matrix(), &inputs, &self.kernel);
-        let kl = self.solve_l(&cov_train_inputs);
+        let cov_train_inputs = self.reduction().covariance(&self.training_inputs.as_matrix(), &inputs);
+        let kl = self.solve_covariance(cov_train_inputs.clone());
 
         // cov_inputs_inputs - (kl.transpose() * kl)
-        let mut cov = make_covariance_matrix(&inputs, &inputs, &self.kernel);
+        let (mut cov, mut variances) = self.covariance_from_kl(&inputs, &kl);
         if let Some(deviations) = self.prior_deviations(&inputs, &kl)
         {
             cov.gemm_tr(1f64, &deviations, &deviations, 1f64);
+            variances += DVector::from_iterator(deviations.ncols(),
+                                                deviations.column_iter().map(|d| d.norm_squared()));
         }
-        let variances = cov.diagonal();
-        subtract_product(&mut cov, &kl);
 
         let mean = self.mean_from_covariance(&inputs, &cov_train_inputs);
         MultivariateNormal::with_variances(mean, cov, &variances)
@@ -817,47 +844,64 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     }
 
     /// Computes `cov(train,train)^-1 * output`.
+    /// If a step of the decomposition is already done, the first weight is the first value of `l^-1 * output` instead.
     ///
     /// The rounding errors of the decomposition are corrected with one step of [iterative refinement](https://en.wikipedia.org/wiki/Iterative_refinement).
     fn make_weights(&self) -> DVector<f64>
     {
+        let reduction = self.reduction();
+        let start = reduction.nb_steps();
         let outputs = self.training_outputs.as_vector();
-        let mut weights = self.covmat_cholesky.solve(&outputs);
+        let size = outputs.nrows() - start;
+        let l = self.covmat_cholesky.l_dirty();
+        let l_rest = l.view((start, start), (size, size));
+        let solve = |rhs: &DVector<f64>| {
+            let whitened = l_rest.solve_lower_triangular(rhs).expect("The covariance matrix is singular.");
+            l_rest.tr_solve_lower_triangular(&whitened).expect("The covariance matrix is singular.")
+        };
+        let mut outputs_rest = outputs.rows(start, size).into_owned();
+        let mut weights = DVector::zeros(outputs.nrows());
+        if start > 0
+        {
+            weights[0] = outputs[0] / l[(0, 0)];
+            outputs_rest.axpy(-weights[0], &l.view((1, 0), (size, 1)).column(0), 1.);
+        }
+        let mut weights_rest = solve(&outputs_rest);
 
         // The rounding errors are negligible if the covariance matrix is far from singular.
-        let smallest_pivot = self.covmat_cholesky.l_dirty().diagonal().min();
-        if smallest_pivot > 100. * self.minimum_noise()
+        let smallest_pivot = l_rest.diagonal().iter().copied().fold(f64::INFINITY, f64::min);
+        if smallest_pivot <= 100. * self.minimum_noise()
         {
-            return weights;
-        }
-
-        // formula: residuals = output - cov(train,train) * weights
-        let inputs = self.training_inputs.as_matrix();
-        let mut residuals: Vec<Dot2<f64>> = outputs.iter().map(|&output| Dot2::from(output)).collect();
-        for (col, x) in inputs.row_iter().enumerate()
-        {
-            for (row, y) in inputs.row_iter().enumerate().skip(col)
+            // formula: residuals = output - cov(train,train) * weights
+            let inputs = self.training_inputs.as_matrix();
+            let (covariance, _) = reduction.symmetric(&inputs.rows(start, size));
+            let mut residuals: Vec<Dot2<f64>> =
+                outputs_rest.iter().map(|&output| Dot2::from(output)).collect();
+            for col in 0..size
             {
-                let covariance = self.kernel.kernel(&x, &y);
-                residuals[row] = residuals[row] + (-covariance, weights[col]);
-                if row != col
+                for row in col..size
                 {
-                    // This coefficient is present two times, as the matrix is symmetric.
-                    residuals[col] = residuals[col] + (-covariance, weights[row]);
+                    residuals[row] = residuals[row] + (-covariance[(row, col)], weights_rest[col]);
+                    if row != col
+                    {
+                        // This coefficient is present two times, as the matrix is symmetric.
+                        residuals[col] = residuals[col] + (-covariance[(row, col)], weights_rest[row]);
+                    }
                 }
+                // The sum of the noise and the variance would be rounded.
+                let noise = noise_variance(self.noise, &self.sample_noises, start + col);
+                residuals[col] = residuals[col] + (-noise, weights_rest[col]);
             }
-            // The sum of the noise and the variance would be rounded.
-            let noise = noise_variance(self.noise, &self.sample_noises, col);
-            residuals[col] = residuals[col] + (-noise, weights[col]);
-        }
-        let residuals = DVector::from_iterator(weights.nrows(), residuals.into_iter().map(|r| r.dot()));
+            let residuals = DVector::from_iterator(size, residuals.into_iter().map(|r| r.dot()));
 
-        // The correction is large if a jitter was added to the covariance matrix, it would then cancel the jitter.
-        let correction = self.covmat_cholesky.solve(&residuals);
-        if correction.norm() < 0.1 * weights.norm()
-        {
-            weights += correction;
+            // The correction is large if a jitter was added to the covariance matrix, it would then cancel the jitter.
+            let correction = solve(&residuals);
+            if correction.norm() < 0.1 * weights_rest.norm()
+            {
+                weights_rest += correction;
+            }
         }
+        weights.rows_mut(start, size).copy_from(&weights_rest);
         weights
     }
 

@@ -4,10 +4,12 @@
 
 mod extendable_matrix;
 mod orthonormal;
+mod reduction;
 #[cfg(feature = "friedrich_serde")]
 pub mod serialization;
 pub use extendable_matrix::{EMatrix, EVector};
 pub use orthonormal::OrthonormalBasis;
+pub use reduction::Reduction;
 
 use crate::parameters::kernel::Kernel;
 use accurate::dot::{traits::DotAccumulator, Dot2};
@@ -132,25 +134,25 @@ pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(
     noise_variance: impl Fn(usize) -> f64)
     -> Result<Cholesky<f64, Dyn>, CholeskyError>
 {
-    // Empty covariance matrix
-    // The upper triangular part stays at zero.
-    // TODO It would be faster to start with an uninitialized matrix but it would require unsafe.
-    let mut covmatrix = DMatrix::<f64>::zeros(inputs.nrows(), inputs.nrows());
-
-    // computes the covariance for all the lower triangular matrix
-    for (col_index, x) in inputs.row_iter().enumerate()
+    let nb_inputs = inputs.nrows();
+    let reduction = Reduction::new(kernel, inputs, noise_variance(0));
+    let start = reduction.nb_steps();
+    let (mut covariance, first_row) = reduction.symmetric(&inputs.rows(start, nb_inputs - start));
+    for i in 0..nb_inputs - start
     {
-        for (row_index, y) in inputs.row_iter().enumerate().skip(col_index)
-        {
-            covmatrix[(row_index, col_index)] = kernel.kernel(&x, &y);
-        }
-
-        // adds diagonal noise
-        covmatrix[(col_index, col_index)] += noise_variance(col_index);
+        covariance[(i, i)] += noise_variance(start + i);
     }
-
-    let variances = covmatrix.diagonal();
-    make_cholesky(covmatrix, &variances)
+    let variances = covariance.diagonal();
+    let cholesky = make_cholesky(covariance, &variances)?;
+    if start == 0
+    {
+        return Ok(cholesky);
+    }
+    let mut l = DMatrix::zeros(nb_inputs, nb_inputs);
+    l[(0, 0)] = reduction.standard_deviation();
+    l.view_mut((1, 0), (nb_inputs - 1, 1)).tr_copy_from(&first_row);
+    l.view_mut((1, 1), (nb_inputs - 1, nb_inputs - 1)).copy_from(&cholesky.unpack());
+    Ok(Cholesky::pack_dirty(l))
 }
 
 /// Computes the Cholesky decomposition of a covariance matrix.
@@ -291,19 +293,22 @@ pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(choles
     let nb_new = nb_inputs - nb_old;
     let new_inputs = all_inputs.rows(nb_old, nb_new);
 
-    let mut x = make_covariance_matrix(&all_inputs.rows(0, nb_old), &new_inputs, kernel);
-    if !l_old.solve_lower_triangular_mut(&mut x)
+    let reduction = Reduction::new(kernel, all_inputs, noise_variance(0));
+    let start = reduction.nb_steps();
+    let mut x = reduction.covariance(&all_inputs.rows(0, nb_old), &new_inputs);
+    if !reduction.solve(l_old, &mut x)
     {
         return None;
     }
 
-    let mut covariance = make_covariance_matrix(&new_inputs, &new_inputs, kernel);
+    let (mut covariance, _) = reduction.symmetric(&new_inputs);
+    covariance.fill_upper_triangle_with_lower_triangle();
     for i in 0..nb_new
     {
         covariance[(i, i)] += noise_variance(nb_old + i);
     }
     let variances = covariance.diagonal();
-    subtract_product(&mut covariance, &x);
+    subtract_product(&mut covariance, &x.rows(start, nb_old - start).into_owned());
     let l_new = covariance.cholesky().filter(|c| is_well_conditioned(c, &variances, nb_inputs))?;
 
     let mut l = DMatrix::<f64>::zeros(nb_inputs, nb_inputs);

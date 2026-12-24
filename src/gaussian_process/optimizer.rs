@@ -13,7 +13,7 @@
 //! The exceptions are the parameters that are zero or that can change sign.
 
 use chrono::Utc;
-use nalgebra::{DMatrix, DVector, RowDVector};
+use nalgebra::{DMatrix, DVector};
 use std::time::Duration;
 
 use super::fitted_prior::FittedPrior;
@@ -97,6 +97,18 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             cov_inv.gemm(-1., &u, &u.transpose(), 1.);
             alpha -= &u * u.tr_mul(&self.training_outputs.as_vector());
         }
+
+        // The constant of the kernel is handled separately, its sums would have large rounding errors.
+        // formula, with 1 a vector full of ones: transpose(1) * alpha = transpose(l^-1 * 1) * (l^-1 * output)
+        let has_constant = self.reduction().nb_steps() > 0;
+        let ones = DVector::from_element(alpha.nrows(), 1.);
+        let mut whitened_ones = self.solve_l(&ones);
+        if let Some(q) = &q
+        {
+            whitened_ones -= q * q.tr_mul(&whitened_ones);
+        }
+        let sum_alpha = whitened_ones.dot(&self.solve_l(&self.training_outputs.as_vector()));
+        let sum_inverse = whitened_ones.norm_squared();
         // Derivative of each parameter for its step.
         let mut scales: Vec<_> =
             parameters.iter()
@@ -112,7 +124,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         {
             for (row, y) in inputs.row_iter().enumerate().skip(col)
             {
-                for (p, gradient) in self.kernel.gradient(&x, &y).into_iter().enumerate()
+                let gradients = if has_constant
+                {
+                    self.kernel.gradient_without_constant(&x, &y)
+                }
+                else
+                {
+                    self.kernel.gradient(&x, &y)
+                };
+                for (p, gradient) in gradients.into_iter().enumerate()
                 {
                     let gradient = gradient * scales[p];
                     products[(row, p)] += gradient * alpha[col];
@@ -127,6 +147,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             }
         }
 
+        if has_constant
+        {
+            for (p, gradient) in self.kernel.constant_gradient().into_iter().enumerate()
+            {
+                products.column_mut(p).add_scalar_mut(gradient * scales[p] * sum_alpha);
+                traces[p] += gradient * scales[p] * sum_inverse;
+            }
+        }
+
         // gradient(K, log(noise)) = 2*noise²*Id
         let noise_index = self.kernel.nb_parameters();
         let noise_gradient = 2. * self.noise * self.noise;
@@ -138,8 +167,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         if is_noise_minimal && products.column(noise_index).dot(&alpha) < traces[noise_index]
         {
             // gradient(K, p) = dp + ratio * gradient(largest variance, p) * Id
-            let input = self.largest_variance_input();
-            for (p, gradient) in self.kernel.gradient(&input, &input).into_iter().enumerate()
+            for (p, gradient) in self.largest_variance_gradient().into_iter().enumerate()
             {
                 let gradient = MINIMUM_NOISE_RATIO * gradient * scales[p];
                 products.column_mut(p).axpy(gradient, &alpha, 1.);
@@ -207,20 +235,48 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         noise_variance * alpha.norm_squared() <= 1.5 * outputs.dot(&alpha)
     }
 
-    /// Returns the training input that has the largest variance according to the kernel.
-    fn largest_variance_input(&self) -> RowDVector<f64>
+    /// Returns the largest variance of the kernel on the training inputs, and the index of the input.
+    /// If the kernel has a constant, this is half of the variance of the difference with the first input.
+    fn largest_variance(&self) -> (f64, usize)
     {
         let inputs = self.training_inputs.as_matrix();
-        let variance = |row: usize| self.kernel.kernel(&inputs.row(row), &inputs.row(row));
-        let row = (0..inputs.nrows()).max_by(|&i, &j| variance(i).total_cmp(&variance(j)));
-        inputs.row(row.expect("The training requires at least one sample.")).into_owned()
+        let covariance =
+            |i: usize, j: usize| self.kernel.kernel_without_constant(&inputs.row(i), &inputs.row(j));
+        let has_constant = self.reduction().nb_steps() > 0;
+        let own = covariance(0, 0);
+        let variances = (0..inputs.nrows()).map(|i| {
+                                               let variance = if has_constant
+                                               {
+                                                   (covariance(i, i) + own) / 2. - covariance(0, i)
+                                               }
+                                               else
+                                               {
+                                                   covariance(i, i)
+                                               };
+                                               (variance, i)
+                                           });
+        variances.max_by(|a, b| a.0.total_cmp(&b.0)).expect("The training requires at least one sample.")
+    }
+
+    /// Returns the gradient of `largest_variance`.
+    fn largest_variance_gradient(&self) -> Vec<f64>
+    {
+        let (_, i) = self.largest_variance();
+        let inputs = self.training_inputs.as_matrix();
+        let gradient =
+            |i: usize, j: usize| self.kernel.gradient_without_constant(&inputs.row(i), &inputs.row(j));
+        let own = gradient(i, i);
+        if self.reduction().nb_steps() == 0
+        {
+            return own;
+        }
+        own.iter().zip(gradient(0, 0)).zip(gradient(0, i)).map(|((a, b), c)| (a + b) / 2. - c).collect()
     }
 
     /// Returns the smallest noise that the fit can use with the current kernel.
     pub(super) fn minimum_noise(&self) -> f64
     {
-        let input = self.largest_variance_input();
-        (MINIMUM_NOISE_RATIO * self.kernel.kernel(&input, &input)).sqrt()
+        (MINIMUM_NOISE_RATIO * self.largest_variance().0).sqrt()
     }
 
     /// Switches to new parameters, the last one is the noise, if they improve the likelihood.

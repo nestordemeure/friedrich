@@ -105,6 +105,41 @@ pub trait Kernel: Default
                                                                       x2: &SRowVector<S2>)
                                                                       -> Vec<f64>;
 
+    /// Optional, a constant that is part of all the covariances: `kernel = constant + kernel_without_constant`.
+    ///
+    /// It improves the precision of the models with a large length scale, for which all the covariances are almost equal to the amplitude.
+    /// It is only useful if `kernel_without_constant` is precise when it is close to zero, for example by using `exp_m1`.
+    ///
+    /// By default, the constant is zero.
+    fn constant(&self) -> f64
+    {
+        0.
+    }
+
+    /// Optional, computes the kernel minus its [`Kernel::constant`].
+    fn kernel_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                                     x1: &SRowVector<S1>,
+                                                                                     x2: &SRowVector<S2>)
+                                                                                     -> f64
+    {
+        self.kernel(x1, x2)
+    }
+
+    /// Optional, derivative of [`Kernel::constant`] for each parameter.
+    fn constant_gradient(&self) -> Vec<f64>
+    {
+        vec![0.; self.nb_parameters()]
+    }
+
+    /// Optional, derivative of [`Kernel::kernel_without_constant`] for each parameter.
+    fn gradient_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                                       x1: &SRowVector<S1>,
+                                                                                       x2: &SRowVector<S2>)
+                                                                                       -> Vec<f64>
+    {
+        self.gradient(x1, x2)
+    }
+
     /// Returns a vector containing all the parameters of the kernel.
     fn get_parameters(&self) -> Vec<f64>;
 
@@ -187,6 +222,25 @@ fn distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(x1: &S
         (x1 - x2).norm_squared()
     };
     limit_distance_squared(distance_squared)
+}
+
+/// Computes `(1 + x + x²/3) * exp(-x) - 1` without rounding errors when x is small.
+fn matern2_minus_one(x: f64) -> f64
+{
+    if x > 0.5
+    {
+        return (1. + x + x * x / 3.) * (-x).exp() - 1.;
+    }
+    // formula: sum((-x)^k / k! * (1 - k + k*(k-1)/3))
+    let mut term = 1.;
+    let mut sum = 0.;
+    for k in 1..16
+    {
+        let k = k as f64;
+        term *= -x / k;
+        sum += term * (1. - k + k * (k - 1.) / 3.);
+    }
+    sum
 }
 
 /// Mean of the squared outputs, a guess of the amplitude for the kernels that also model the mean of the data.
@@ -904,6 +958,35 @@ impl Kernel for SquaredExp
         vec![grad_ls, grad_ampl]
     }
 
+    fn constant(&self) -> f64
+    {
+        self.ampl.abs()
+    }
+
+    fn constant_gradient(&self) -> Vec<f64>
+    {
+        vec![0., self.ampl.signum()]
+    }
+
+    fn kernel_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                                     x1: &SRowVector<S1>,
+                                                                                     x2: &SRowVector<S2>)
+                                                                                     -> f64
+    {
+        self.ampl.abs() * (-distance_squared(x1, x2) / (2. * self.ls * self.ls)).exp_m1()
+    }
+
+    fn gradient_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                                       x1: &SRowVector<S1>,
+                                                                                       x2: &SRowVector<S2>)
+                                                                                       -> Vec<f64>
+    {
+        let distance_squared = distance_squared(x1, x2);
+        let similarity_minus_one = (-distance_squared / (2. * self.ls * self.ls)).exp_m1();
+        let grad_ls = distance_squared * self.ampl.abs() * (similarity_minus_one + 1.) / self.ls.powi(3);
+        vec![grad_ls, self.ampl.signum() * similarity_minus_one]
+    }
+
     fn rescale(&mut self, scale: f64)
     {
         self.ampl *= scale;
@@ -1220,6 +1303,35 @@ impl Kernel for Matern2
         let grad_ampl =
             self.ampl.signum() * (1f64 + x + (5f64 * distance * distance) / (3f64 * l * l)) * (-x).exp();
         vec![grad_ls, grad_ampl]
+    }
+
+    fn constant(&self) -> f64
+    {
+        self.ampl.abs()
+    }
+
+    fn constant_gradient(&self) -> Vec<f64>
+    {
+        vec![0., self.ampl.signum()]
+    }
+
+    fn kernel_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                                     x1: &SRowVector<S1>,
+                                                                                     x2: &SRowVector<S2>)
+                                                                                     -> f64
+    {
+        let x = (5. * distance_squared(x1, x2)).sqrt() / self.ls.abs();
+        self.ampl.abs() * matern2_minus_one(x)
+    }
+
+    fn gradient_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
+                                                                                       x1: &SRowVector<S1>,
+                                                                                       x2: &SRowVector<S2>)
+                                                                                       -> Vec<f64>
+    {
+        let x = (5. * distance_squared(x1, x2)).sqrt() / self.ls.abs();
+        let grad_ls = self.ampl.abs() * x * x * (1. + x) * (-x).exp() / (3. * self.ls);
+        vec![grad_ls, self.ampl.signum() * matern2_minus_one(x)]
     }
 
     fn rescale(&mut self, scale: f64)
