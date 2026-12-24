@@ -2,6 +2,9 @@ use super::Inputs;
 use crate::parameters::kernel::Kernel;
 use nalgebra::{DMatrix, DVector, RowDVector};
 
+/// Largest variance that a kernel can have without its constant, as a fraction of the constant.
+const MAXIMUM_REST_RATIO: f64 = 1e-3;
+
 /// First step of the Cholesky decomposition of the training covariance, computed without its rounding errors.
 ///
 /// With a large length scale, all the covariances are almost equal to the constant of the kernel.
@@ -9,7 +12,11 @@ use nalgebra::{DMatrix, DVector, RowDVector};
 /// Thus we compute the result of this step from the kernel without its constant.
 ///
 /// The first training sample is the reference: what is left is the covariance once this sample is known.
-/// Nothing is removed if the kernel does not have a constant or if the reference does not have a noise.
+///
+/// Nothing is removed if:
+/// - the kernel does not have a constant,
+/// - the variances are not small once the constant is removed, such as the ones of a linear kernel far from zero: their rounding errors would replace the ones of the constant,
+/// - the reference does not have a noise, as it would give an infinite weight to the samples that have the same input.
 pub struct Reduction<'a, K: Kernel>
 {
     kernel: &'a K,
@@ -27,13 +34,29 @@ impl<'a, K: Kernel> Reduction<'a, K>
     /// `noise_variance` is the variance of the noise of the first training sample.
     pub fn new(kernel: &'a K, training_inputs: Inputs<'a>, noise_variance: f64) -> Self
     {
+        let maximum = MAXIMUM_REST_RATIO * kernel.constant();
+        // The square of a tiny noise can be zero.
+        let is_useful = maximum.is_normal()
+                        && maximum > 0.
+                        && noise_variance.is_normal()
+                        && (0..training_inputs.nrows()).all(|i| {
+                                                           let input = training_inputs.row(i);
+                                                           kernel.kernel(input, input).abs() <= maximum
+                                                       });
+        Self::with_nb_steps(kernel, training_inputs, noise_variance, usize::from(is_useful))
+    }
+
+    /// Same as `new` if the number of steps is already known.
+    pub fn with_nb_steps(kernel: &'a K,
+                         training_inputs: Inputs<'a>,
+                         noise_variance: f64,
+                         nb_steps: usize)
+                         -> Self
+    {
         let reference = training_inputs.row(0);
         let rest = kernel.kernel(reference, reference) + noise_variance;
-        let constant = kernel.constant();
-        let variance = constant + rest;
-        // A reference without noise would give an infinite weight to the samples that have the same input.
-        let is_valid = constant > 0. && constant.is_normal() && variance.is_normal() && noise_variance > 0.;
-        Reduction { kernel, constant: if is_valid { constant } else { 0. }, reference, rest, variance }
+        let constant = if nb_steps > 0 { kernel.constant() } else { 0. };
+        Reduction { kernel, constant, reference, rest, variance: constant + rest }
     }
 
     /// Number of steps of the decomposition that are already done, zero or one.
@@ -113,6 +136,21 @@ impl<'a, K: Kernel> Reduction<'a, K>
             self.reduce(&mut variance, &[references[i]], references[i]);
             variance[0]
         })
+    }
+
+    /// Returns the size of the values that were used to compute the variances of some inputs, which gives the size of the rounding errors.
+    /// `covariance` is the output of `symmetric`, with or without the noise.
+    pub fn scales(&self, inputs: Inputs, covariance: &DMatrix<f64>) -> DVector<f64>
+    {
+        let mut scales = covariance.diagonal();
+        if self.constant > 0.
+        {
+            for (i, scale) in scales.iter_mut().enumerate()
+            {
+                *scale += self.kernel.kernel(inputs.row(i), inputs.row(i)).abs();
+            }
+        }
+        scales
     }
 
     /// Computes the covariance between the training samples and some inputs.

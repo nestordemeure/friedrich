@@ -112,7 +112,8 @@ pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
     /// Product of the inverse of the covariance matrix and of the outputs, stored to speed up the predictions.
     #[cfg_attr(feature = "friedrich_serde", serde(skip_serializing))]
     weights: DVector<f64>,
-    /// Covariance between the first training sample and the other ones, stored to speed up the predictions, see `Reduction`.
+    /// Covariance between the first training sample and all of them, stored to speed up the predictions.
+    /// It is empty if there is no `Reduction`.
     #[cfg_attr(feature = "friedrich_serde", serde(skip_serializing))]
     reference_covariances: DVector<f64>,
     /// Was the prior fitted on the training data? Its uncertainty is then part of the predictions.
@@ -572,33 +573,43 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                        noise_variance(self.noise, &self.sample_noises, 0))
     }
 
+    /// Same as `reduction`, but uses the values stored for the predictions.
+    fn stored_reduction(&self) -> Reduction<'_, KernelType>
+    {
+        Reduction::with_nb_steps(&self.kernel,
+                                 self.training_inputs.as_inputs(),
+                                 noise_variance(self.noise, &self.sample_noises, 0),
+                                 usize::from(!self.reference_covariances.is_empty()))
+    }
+
     /// Computes the covariance between the training samples and some inputs, see `Reduction::covariance`.
     fn covariance_with_training(&self, inputs: &DMatrix<f64>) -> DMatrix<f64>
     {
         let inputs = EMatrix::new(inputs.clone());
-        self.reduction()
+        self.stored_reduction()
             .covariance(self.training_inputs.as_inputs(), &self.reference_covariances, inputs.as_inputs())
     }
 
     /// Computes `l^-1 * cov(train,input)` from the output of `covariance_with_training`.
     fn solve_covariance(&self, mut covariance: DMatrix<f64>) -> DMatrix<f64>
     {
-        assert!(self.reduction().solve(self.covmat_cholesky.l_dirty(), &mut covariance),
+        assert!(self.stored_reduction().solve(self.covmat_cholesky.l_dirty(), &mut covariance),
                 "The covariance matrix is singular.");
         covariance
     }
 
     /// Computes `cov(input,input) - cov(input,train) * cov(train,train)^-1 * cov(train,input)`, without the uncertainty of the prior.
-    /// Also returns the variances from which the product was subtracted.
+    /// Also returns the size of the values from which the product was subtracted.
     fn covariance_from_kl(&self, inputs: &DMatrix<f64>, kl: &DMatrix<f64>) -> (DMatrix<f64>, DVector<f64>)
     {
-        let reduction = self.reduction();
-        let (mut covariance, _) = reduction.symmetric(EMatrix::new(inputs.clone()).as_inputs());
+        let reduction = self.stored_reduction();
+        let inputs = EMatrix::new(inputs.clone());
+        let (mut covariance, _) = reduction.symmetric(inputs.as_inputs());
         covariance.fill_upper_triangle_with_lower_triangle();
-        let variances = covariance.diagonal();
+        let scales = reduction.scales(inputs.as_inputs(), &covariance);
         let start = reduction.nb_steps();
         subtract_product(&mut covariance, &kl.rows(start, kl.nrows() - start).into_owned());
-        (covariance, variances)
+        (covariance, scales)
     }
 
     /// Converts inputs and checks their number of columns.
@@ -652,7 +663,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Computes the diagonal of `cov(input,input) - transpose(kl) * kl`, which is never negative, and adds the uncertainty of the prior.
     fn variances_from_kl(&self, inputs: &DMatrix<f64>, kl: &DMatrix<f64>) -> DVector<f64>
     {
-        let reduction = self.reduction();
+        let reduction = self.stored_reduction();
         let start = reduction.nb_steps();
         let own_variances = reduction.variances(EMatrix::new(inputs.clone()).as_inputs());
         let rest = kl.rows(start, kl.nrows() - start);
@@ -859,7 +870,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     fn update_weights(&mut self)
     {
         self.weights = self.make_weights();
-        self.reference_covariances = self.reduction().reference_covariances(self.training_inputs.as_inputs());
+        let reduction = self.reduction();
+        self.reference_covariances = if reduction.nb_steps() > 0
+        {
+            reduction.reference_covariances(self.training_inputs.as_inputs())
+        }
+        else
+        {
+            DVector::zeros(0)
+        };
     }
 
     /// Computes `cov(train,train)^-1 * output`.

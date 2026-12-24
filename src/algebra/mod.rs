@@ -121,8 +121,8 @@ pub fn make_cholesky_cov_matrix<K: Kernel>(inputs: Inputs,
     {
         covariance[(i, i)] += noise_variance(start + i);
     }
-    let variances = covariance.diagonal();
-    let cholesky = make_cholesky(covariance, &variances)?;
+    let scales = reduction.scales(inputs.skip(start), &covariance);
+    let cholesky = make_cholesky(covariance, &scales)?;
     if start == 0
     {
         return Ok(cholesky);
@@ -305,9 +305,9 @@ pub fn add_rows_cholesky_cov_matrix<K: Kernel>(cholesky: &Cholesky<f64, Dyn>,
     {
         covariance[(i, i)] += noise_variance(nb_old + i);
     }
-    let variances = covariance.diagonal();
+    let scales = reduction.scales(new_inputs, &covariance);
     subtract_product(&mut covariance, &x.rows(start, nb_old - start).into_owned());
-    let l_new = covariance.cholesky().filter(|c| is_well_conditioned(c, &variances, nb_inputs))?;
+    let l_new = covariance.cholesky().filter(|c| is_well_conditioned(c, &scales, nb_inputs))?;
 
     let mut l = DMatrix::<f64>::zeros(nb_inputs, nb_inputs);
     l.view_mut((0, 0), (nb_old, nb_old)).copy_from(l_old);

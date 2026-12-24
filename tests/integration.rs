@@ -2081,6 +2081,48 @@ fn quadratic_function_is_fitted_precisely()
 }
 
 #[test]
+fn trends_support_inputs_that_are_far_from_zero()
+{
+    use friedrich::kernel::{Constant, KernelArith, Linear, Matern2};
+    // The variance of a linear kernel is a lot larger than its constant for these inputs.
+    let days: Vec<_> = (0..40).map(|i| vec![1.7e9 + 86400. * i as f64]).collect();
+    let outputs: Vec<_> = (0..40).map(|i| 0.1 * i as f64 + (i as f64 * 0.5).sin()).collect();
+    let trend = KernelArith(Linear::default()) + KernelArith(Gaussian::new(3e5, 1.));
+    let gp =
+        GaussianProcess::builder(days.clone(), outputs.clone()).set_kernel(trend).set_noise(0.1).try_train();
+    assert!(gp.is_ok());
+    let trend = KernelArith(Constant::default()) * KernelArith(Linear::default());
+    let kernel = KernelArith(trend) + KernelArith(Matern2::default());
+    assert!(GaussianProcess::builder(days, outputs).set_kernel(kernel).fit_kernel().try_train().is_ok());
+
+    // The fitted uncertainty must include the rounding errors.
+    let output = |year: f64| 0.02 * (year - 2000.) + (year / 5.).sin();
+    let years: Vec<_> = (0..40).map(|i| vec![1980. + i as f64]).collect();
+    let outputs: Vec<_> = years.iter().map(|x| output(x[0])).collect();
+    let kernel = KernelArith(Linear::default()) + KernelArith(Gaussian::default());
+    let gp = GaussianProcess::builder(years, outputs).set_kernel(kernel).fit_kernel().train();
+    let nb_inside = (0..39).filter(|&i| {
+                               let year = 1980.5 + i as f64;
+                               let (mean, variance) = gp.predict_mean_variance(&vec![year]);
+                               (mean - output(year)).abs() < 2. * variance.sqrt()
+                           })
+                           .count();
+    assert!(nb_inside > 30, "{nb_inside} intervals out of 39 are right");
+}
+
+#[test]
+fn repeated_first_sample_supports_tiny_noises()
+{
+    let inputs = vec![vec![0.], vec![0.], vec![1.]];
+    for noise in [1e-157, 1e-170, 1e-300]
+    {
+        let gp = GaussianProcess::builder(inputs.clone(), vec![1., 1.001, 2.]).set_noise(noise).train();
+        let prediction: f64 = gp.predict(&vec![0.1]);
+        assert!((prediction - 1.13).abs() < 0.02, "noise {noise}: {prediction}");
+    }
+}
+
+#[test]
 fn samples_vary_as_much_as_predicted()
 {
     use friedrich::kernel::SquaredExp;

@@ -232,65 +232,77 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         noise_variance * alpha.norm_squared() <= 1.5 * outputs.dot(&alpha)
     }
 
-    /// Returns the largest variance that is left by the reduction on the training inputs, and the index of the input.
-    /// If a step is done, we use half of the variance of the difference with the first input.
-    fn largest_variance(&self) -> (f64, usize)
+    /// Returns the largest variance that is used in the covariance matrix, and its gradient if it is requested.
+    ///
+    /// If the constant of the kernel is removed, this is the largest of:
+    /// - the variances without the constant,
+    /// - half of the variances of the difference with the first sample.
+    fn largest_variance(&self, with_gradient: bool) -> (f64, Vec<f64>)
     {
         let inputs = self.training_inputs.as_inputs();
         let own_variance = |i: usize| self.kernel.kernel(inputs.row(i), inputs.row(i));
-        let mut variances: Vec<_> = (0..inputs.nrows()).map(own_variance).collect();
-        if self.reduction().nb_steps() > 0
+        let has_reduction = self.reduction().nb_steps() > 0;
+        let constant = if has_reduction { 0. } else { self.kernel.constant() };
+        let mut covariances = vec![0.; inputs.nrows()];
+        if has_reduction
         {
-            let reference_variance = variances[0];
-            let mut covariances = vec![0.; inputs.nrows()];
             self.kernel.kernel_batch(inputs.row(0), &inputs, &mut covariances);
-            for (variance, covariance) in variances.iter_mut().zip(covariances)
-            {
-                *variance = (*variance + reference_variance) / 2. - covariance;
-            }
         }
-        else
+        let reference_variance = own_variance(0);
+        let candidates =
+            covariances.into_iter().enumerate().flat_map(|(i, covariance)| {
+                                                   let variance = own_variance(i);
+                                                   let difference =
+                                                       (variance + reference_variance) / 2. - covariance;
+                                                   [((constant + variance).abs(), i, false),
+                                                    (if has_reduction { difference } else { 0. }, i, true)]
+                                               });
+        let (largest, i, is_difference) = candidates.max_by(|a, b| a.0.total_cmp(&b.0))
+                                                    .expect("The training requires at least one sample.");
+        if !with_gradient
         {
-            variances.iter_mut().for_each(|variance| *variance += self.kernel.constant());
+            return (largest, vec![]);
         }
-        let largest = variances.into_iter().enumerate().max_by(|a, b| a.1.total_cmp(&b.1));
-        let (index, variance) = largest.expect("The training requires at least one sample.");
-        (variance, index)
+
+        let gradient = |i: usize, j: usize| {
+            let mut gradient = DVector::zeros(self.kernel.nb_parameters());
+            self.kernel.gradient(inputs.row(i), inputs.row(j), gradient.as_mut_slice());
+            gradient
+        };
+        if is_difference
+        {
+            let result = (gradient(i, i) + gradient(0, 0)) / 2. - gradient(0, i);
+            return (largest, result.as_slice().to_vec());
+        }
+        let mut result = gradient(i, i);
+        if !has_reduction
+        {
+            let mut constant_gradient = DVector::zeros(self.kernel.nb_parameters());
+            self.kernel.constant_gradient(constant_gradient.as_mut_slice());
+            result += constant_gradient;
+        }
+        result *= (constant + own_variance(i)).signum();
+        (largest, result.as_slice().to_vec())
     }
 
     /// Returns the smallest noise that the fit can use with the current kernel.
     pub(super) fn minimum_noise(&self) -> f64
     {
-        let (variance, _) = self.largest_variance();
+        let (variance, _) = self.largest_variance(false);
         (MINIMUM_NOISE_RATIO * variance).max(MINIMUM_CONSTANT_RATIO * self.kernel.constant()).sqrt()
     }
 
     /// Returns the gradient of the square of `minimum_noise`.
     fn minimum_noise_gradient(&self) -> Vec<f64>
     {
-        let mut constant_gradient = vec![0.; self.kernel.nb_parameters()];
-        self.kernel.constant_gradient(&mut constant_gradient);
-        let (variance, index) = self.largest_variance();
+        let (variance, gradient) = self.largest_variance(true);
         if MINIMUM_CONSTANT_RATIO * self.kernel.constant() > MINIMUM_NOISE_RATIO * variance
         {
+            let mut constant_gradient = vec![0.; self.kernel.nb_parameters()];
+            self.kernel.constant_gradient(&mut constant_gradient);
             return constant_gradient.into_iter().map(|g| MINIMUM_CONSTANT_RATIO * g).collect();
         }
-
-        let inputs = self.training_inputs.as_inputs();
-        let gradient = |i: usize, j: usize| {
-            let mut gradient = vec![0.; self.kernel.nb_parameters()];
-            self.kernel.gradient(inputs.row(i), inputs.row(j), &mut gradient);
-            DVector::from_vec(gradient)
-        };
-        let variance_gradient = if self.reduction().nb_steps() > 0
-        {
-            (gradient(index, index) + gradient(0, 0)) / 2. - gradient(0, index)
-        }
-        else
-        {
-            gradient(index, index) + DVector::from_vec(constant_gradient)
-        };
-        variance_gradient.iter().map(|g| MINIMUM_NOISE_RATIO * g).collect()
+        gradient.into_iter().map(|g| MINIMUM_NOISE_RATIO * g).collect()
     }
 
     /// Switches to new parameters, the last one is the noise, if they improve the likelihood.
@@ -482,7 +494,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         for _ in 0..max_iter
         {
-            // The damping insures that the matrix can be inverted and that the step is finite.
+            // The damping ensures that the matrix can be inverted and that the step is finite.
             let mut damping = 1e-8 * (curvature.diagonal().max() + gradient.amax()) + f64::MIN_POSITIVE;
             let mut step = damped_step(&gradient, &curvature, damping)?;
             if gradient.dot(&step) / 2. < tolerance || is_too_long()

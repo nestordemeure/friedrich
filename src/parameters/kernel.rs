@@ -419,6 +419,7 @@ fn exp_and_exp_m1(x: f64) -> (f64, f64)
     // Adding it to a number rounds the number, its last bits are then an integer.
     const ROUND: f64 = 6755399441055744.;
 
+    debug_assert!(!(x > 0.), "The formula is only valid for negative values.");
     // The exponential is negligible below this limit, NaN are kept.
     let is_negligible = x < -700.;
     let x = if is_negligible { -700. } else { x };
