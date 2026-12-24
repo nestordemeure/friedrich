@@ -2053,8 +2053,25 @@ fn predictions_of_a_large_model_do_not_depend_on_the_order_of_the_samples()
     for i in 0..tests.len()
     {
         let change = (means[i] - new_means[i]).abs() / variances[i].sqrt();
-        assert!(change < 0.03, "changed by {change} standard deviations");
+        assert!(change < 0.015, "changed by {change} standard deviations");
         let ratio = new_variances[i] / variances[i];
         assert!((ratio - 1.).abs() < 0.03, "variance multiplied by {ratio}");
     }
+}
+
+#[test]
+fn constructors_give_the_same_predictions()
+{
+    use friedrich::prior::ConstantPrior;
+    use friedrich::kernel::SquaredExp;
+    // The variance of the kernel is 1e12 times the variance of the noise.
+    let inputs: Vec<_> = (0..300).map(|i| vec![(i as f64 * 0.7548776662466927).fract() * 6. - 3.]).collect();
+    let outputs: Vec<_> = inputs.iter().map(|x| x[0] * x[0] + 0.03 * (x[0] * 70.).sin()).collect();
+    let kernel = SquaredExp::new(200., 9e8);
+    let gp = GaussianProcess::new(ConstantPrior::new(3.), kernel, 0.03, inputs.clone(), outputs.clone());
+    let built = GaussianProcess::builder(inputs.clone(), outputs).set_prior(ConstantPrior::new(3.))
+                                                                 .set_kernel(kernel)
+                                                                 .set_noise(0.03)
+                                                                 .train();
+    assert_eq!(gp.predict(&inputs), built.predict(&inputs));
 }

@@ -232,12 +232,14 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                              training_outputs: T::InVector)
                              -> Result<Self, CholeskyError>
     {
-        Self::with_sample_noises(prior,
-                                 kernel,
-                                 noise,
-                                 None,
-                                 T::into_dmatrix(training_inputs),
-                                 T::into_dvector(training_outputs))
+        let mut gp = Self::with_sample_noises(prior,
+                                              kernel,
+                                              noise,
+                                              None,
+                                              T::into_dmatrix(training_inputs),
+                                              T::into_dvector(training_outputs))?;
+        gp.weights = gp.make_weights();
+        Ok(gp)
     }
 
     /// Creates a new gaussian process, `sample_noises` is the known noise of each sample.
@@ -615,7 +617,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                               .zip(kl.column_iter())
                               .map(|(row, col)| -compensated_dot(-self.kernel.kernel(&row, &row), &col, &col))
                               // Rounding errors can give a negative value, a NaN is kept.
-                              .map(|variance| if variance < 0. { 0. } else { variance });
+                              .map(|variance| if variance <= 0. { 0. } else { variance });
         let mut variances = DVector::from_iterator(inputs.nrows(), variances);
         if let Some(deviations) = self.prior_deviations(inputs, kl)
         {
@@ -821,6 +823,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         let outputs = self.training_outputs.as_vector();
         let mut weights = self.covmat_cholesky.solve(&outputs);
+
+        // The rounding errors are negligible if the covariance matrix is far from singular.
+        let smallest_pivot = self.covmat_cholesky.l_dirty().diagonal().min();
+        if smallest_pivot > 100. * self.minimum_noise()
+        {
+            return weights;
+        }
 
         // formula: residuals = output - cov(train,train) * weights
         let inputs = self.training_inputs.as_matrix();

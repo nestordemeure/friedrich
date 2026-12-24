@@ -217,7 +217,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     }
 
     /// Returns the smallest noise that the fit can use with the current kernel.
-    fn minimum_noise(&self) -> f64
+    pub(super) fn minimum_noise(&self) -> f64
     {
         let input = self.largest_variance_input();
         (MINIMUM_NOISE_RATIO * self.kernel.kernel(&input, &input)).sqrt()
