@@ -81,17 +81,23 @@ impl<T: Input> MultivariateNormal<T>
     {
         assert!(covariance.iter().all(|c| c.is_finite()),
                 "MultivariateNormal: the covariance is not finite!");
-        let covariance_root = match make_cholesky(covariance.clone(), variances)
-        {
-            Ok(cholesky) => cholesky.unpack(),
-            Err(_) =>
-            {
-                // Ignores the negative eigenvalues, which come from the rounding errors.
-                let eigen = covariance.symmetric_eigen();
-                let deviations = eigen.eigenvalues.map(|value| value.max(0.).sqrt());
-                eigen.eigenvectors * DMatrix::from_diagonal(&deviations)
-            }
+        // A jitter that is small for `variances` can still be large for the covariance.
+        let is_jitter_negligible = |root: &DMatrix<f64>| {
+            root.row_iter()
+                .zip(covariance.diagonal().iter())
+                .all(|(row, variance)| row.norm_squared() <= 1.01 * variance)
         };
+        let cholesky_root = make_cholesky(covariance.clone(), variances).ok().map(|c| c.unpack());
+        let covariance_root =
+            cholesky_root.filter(is_jitter_negligible).unwrap_or_else(|| {
+                                                          // Slower, ignores the negative eigenvalues, which come from the rounding errors.
+                                                          let eigen = covariance.symmetric_eigen();
+                                                          let deviations =
+                                                              eigen.eigenvalues
+                                                                   .map(|value| value.max(0.).sqrt());
+                                                          eigen.eigenvectors
+                                                          * DMatrix::from_diagonal(&deviations)
+                                                      });
         MultivariateNormal { mean, covariance_root, input_type: PhantomData }
     }
 

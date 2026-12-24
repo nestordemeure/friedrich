@@ -2063,6 +2063,40 @@ fn predictions_of_a_large_model_do_not_depend_on_the_order_of_the_samples()
 }
 
 #[test]
+fn samples_vary_as_much_as_predicted()
+{
+    use friedrich::kernel::SquaredExp;
+    use friedrich::prior::LinearPrior;
+    use rand::{SeedableRng, rngs::StdRng};
+    let coordinate = |i: usize, step: f64| (i as f64 * step).fract() * 6. - 3.;
+    let input = |i| vec![coordinate(i, 0.7548776662466927), coordinate(i, 0.5698402909980532)];
+    let inputs: Vec<_> = (1..=200).map(input).collect();
+    let outputs: Vec<_> = inputs.iter().map(|x| x[0] * x[0] + x[0] * x[1]).collect();
+    let tests: Vec<_> = (1000..1050).map(input).collect();
+    // The variance of the last kernel is 1e12 times the variance of the noise.
+    for kernel in [SquaredExp::new(1., 1.), SquaredExp::new(100., 9e6), SquaredExp::new(200., 9e8)]
+    {
+        let gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(kernel)
+                                                                          .set_noise(0.03)
+                                                                          .set_prior(LinearPrior::default(2))
+                                                                          .fit_prior()
+                                                                          .train();
+        let variances = gp.predict_variance(&tests);
+        let distribution = gp.sample_at(&tests);
+        let means = distribution.mean();
+        let mut rng = StdRng::seed_from_u64(0);
+        let samples: Vec<_> = (0..2000).map(|_| distribution.sample(&mut rng)).collect();
+        for i in 0..tests.len()
+        {
+            let variance =
+                samples.iter().map(|s| (s[i] - means[i]).powi(2)).sum::<f64>() / samples.len() as f64;
+            let ratio = (variance / variances[i]).sqrt();
+            assert!((ratio - 1.).abs() < 0.1, "{kernel:?}: deviation multiplied by {ratio}");
+        }
+    }
+}
+
+#[test]
 fn constructors_give_the_same_predictions()
 {
     use friedrich::prior::ConstantPrior;
