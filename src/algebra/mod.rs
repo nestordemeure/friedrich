@@ -53,7 +53,7 @@ impl std::fmt::Display for CholeskyError
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result
     {
         write!(f,
-               "Cholesky decomposition failed, check the inputs, the outputs and the kernel, or increase the noise")
+               "Cholesky decomposition failed, check the inputs, the outputs, the kernel and the prior, or increase the noise")
     }
 }
 

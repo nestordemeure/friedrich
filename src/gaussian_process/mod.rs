@@ -320,18 +320,24 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                 noise);
         // The model is trained on the residual of the prior.
         let inputs = self.training_inputs.as_matrix();
-        let training_outputs =
-            self.training_outputs.as_vector() + self.prior.prior(&inputs) - prior.prior(&inputs);
+        let previous_outputs = self.training_outputs.as_vector().into_owned();
+        let training_outputs = &previous_outputs + self.prior.prior(&inputs) - prior.prior(&inputs);
         check_outputs(&training_outputs)?;
 
-        self.change_covariance(kernel, noise)?;
         self.training_outputs.assign(&training_outputs);
-        self.prior = prior;
-        self.is_prior_fitted = false;
-        self.update_predictions()
+        let previous_prior = std::mem::replace(&mut self.prior, prior);
+        let was_prior_fitted = std::mem::replace(&mut self.is_prior_fitted, false);
+        let result = self.try_set_kernel(kernel, noise);
+        if result.is_err()
+        {
+            self.training_outputs.assign(&previous_outputs);
+            self.prior = previous_prior;
+            self.is_prior_fitted = was_prior_fitted;
+        }
+        result
     }
 
-    /// Changes the kernel and retrains the model, without fitting its parameters.
+    /// Changes the kernel and the noise and retrains the model, without fitting them.
     ///
     /// ```rust
     /// # use friedrich::gaussian_process::GaussianProcess;
@@ -339,31 +345,29 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
     /// # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
     /// # let mut gp = GaussianProcess::default(training_inputs, training_outputs);
-    /// gp.set_kernel(Gaussian::new(2.0, gp.kernel().ampl));
+    /// // Changes the length scale, keeps the amplitude and the noise.
+    /// gp.set_kernel(Gaussian::new(2.0, gp.kernel().ampl), gp.noise());
     /// ```
     ///
+    /// If the prior was fitted, its weights are updated.
+    ///
     /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_set_kernel`].
-    pub fn set_kernel(&mut self, kernel: KernelType)
+    pub fn set_kernel(&mut self, kernel: KernelType, noise: f64)
     {
-        self.try_set_kernel(kernel).unwrap_or_else(|error| panic!("{error}"))
+        self.try_set_kernel(kernel, noise).unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// Same as [`GaussianProcess::set_kernel`] but returns an error if the Cholesky decomposition fails.
     ///
     /// After an error, the model is unchanged.
-    pub fn try_set_kernel(&mut self, kernel: KernelType) -> Result<(), CholeskyError>
+    pub fn try_set_kernel(&mut self, kernel: KernelType, noise: f64) -> Result<(), CholeskyError>
     {
-        self.change_covariance(kernel, self.noise)?;
-        self.update_predictions()
-    }
-
-    /// Changes the kernel and the noise, the predictions must then be updated.
-    /// The model is unchanged after an error.
-    fn change_covariance(&mut self, kernel: KernelType, noise: f64) -> Result<(), CholeskyError>
-    {
+        assert!(noise >= 0.,
+                "The noise parameter should be non-negative but we tried to set it to {}",
+                noise);
         let previous_kernel = std::mem::replace(&mut self.kernel, kernel);
         let previous_noise = std::mem::replace(&mut self.noise, noise);
-        let result = self.retrain();
+        let result = self.make_cholesky().and_then(|cholesky| self.set_cholesky(cholesky));
         if result.is_err()
         {
             self.kernel = previous_kernel;
@@ -477,24 +481,19 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             self.sample_noises = Some(noises);
         }
         // add new rows to cholesky matrix
-        match add_rows_cholesky_cov_matrix(&self.covmat_cholesky,
-                                           &self.training_inputs.as_matrix(),
-                                           &self.kernel,
-                                           |i| noise_variance(self.noise, &self.sample_noises, i))
+        let cholesky = add_rows_cholesky_cov_matrix(&self.covmat_cholesky,
+                                                    &self.training_inputs.as_matrix(),
+                                                    &self.kernel,
+                                                    |i| noise_variance(self.noise, &self.sample_noises, i));
+        let result = cholesky.map_or_else(|| self.make_cholesky(), Ok)
+                             .and_then(|cholesky| self.set_cholesky(cholesky));
+        if result.is_err()
         {
-            Some(covmat_cholesky) => self.covmat_cholesky = covmat_cholesky,
-            None =>
-            {
-                if let Err(error) = self.retrain()
-                {
-                    self.training_inputs.truncate(nb_old_inputs);
-                    self.training_outputs.truncate(nb_old_inputs);
-                    self.sample_noises = previous_noises;
-                    return Err(error);
-                }
-            }
+            self.training_inputs.truncate(nb_old_inputs);
+            self.training_outputs.truncate(nb_old_inputs);
+            self.sample_noises = previous_noises;
         }
-        self.update_predictions()
+        result
     }
 
     //----------------------------------------------------------------------------------------------
@@ -504,6 +503,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     ///
     /// This quantity can be used for model selection.
     /// Given two models trained on the same data, the one with the highest score is the most likely to have produced the data.
+    /// It considers that the prior is certain, thus it favours the fitted priors that have many weights.
     pub fn likelihood(&self) -> f64
     {
         // formula : -1/2 (transpose(output)*cov(train,train)^-1*output + log|cov(train,train)| + size(train)*log(2*pi))
@@ -752,8 +752,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         if fit_prior
         {
+            // Finds the errors before the model is modified.
+            self.prior_functions()?;
             self.is_prior_fitted = true;
-            self.fitted_prior = None;
             // Gets the original data back in order to update the prior.
             let training_outputs =
                 self.training_outputs.as_vector() + self.prior.prior(&self.training_inputs.as_matrix());
@@ -774,9 +775,11 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
     /// Updates the weights of a fitted prior and the values stored to speed up the predictions.
     /// To be called when the samples or the Cholesky decomposition change.
+    ///
+    /// The model is unchanged after an error.
     fn update_predictions(&mut self) -> Result<(), CholeskyError>
     {
-        let fitted_prior = self.prior_basis().map(|basis| self.make_fitted_prior(&basis));
+        let fitted_prior = self.prior_basis()?.map(|basis| self.make_fitted_prior(&basis));
         if let Some(fitted_prior) = &fitted_prior
         {
             self.fit_prior_weights(fitted_prior)?;
@@ -786,13 +789,24 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         Ok(())
     }
 
-    /// Recomputes the Cholesky decomposition from the current parameters.
-    fn retrain(&mut self) -> Result<(), CholeskyError>
+    /// Changes the Cholesky decomposition and updates the predictions.
+    /// The model is unchanged after an error.
+    fn set_cholesky(&mut self, cholesky: Cholesky<f64, Dyn>) -> Result<(), CholeskyError>
     {
-        self.covmat_cholesky =
-            make_cholesky_cov_matrix(&self.training_inputs.as_matrix(), &self.kernel, |i| {
-                noise_variance(self.noise, &self.sample_noises, i)
-            })?;
-        Ok(())
+        let previous_cholesky = std::mem::replace(&mut self.covmat_cholesky, cholesky);
+        let result = self.update_predictions();
+        if result.is_err()
+        {
+            self.covmat_cholesky = previous_cholesky;
+        }
+        result
+    }
+
+    /// Computes the Cholesky decomposition from the current parameters.
+    fn make_cholesky(&self) -> Result<Cholesky<f64, Dyn>, CholeskyError>
+    {
+        make_cholesky_cov_matrix(&self.training_inputs.as_matrix(), &self.kernel, |i| {
+            noise_variance(self.noise, &self.sample_noises, i)
+        })
     }
 }

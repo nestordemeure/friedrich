@@ -12,44 +12,36 @@ use nalgebra::{DMatrix, DVector};
 #[derive(Clone)]
 pub(super) struct FittedPrior
 {
-    /// Converts the functions of the prior to a basis without redundant functions.
+    /// Converts the functions of the prior to an orthonormal basis.
     transformation: DMatrix<f64>,
-    /// l^-1 * basis, where covariance = l * transpose(l)
-    whitened_basis: DMatrix<f64>,
-    /// QR decomposition of the whitened basis.
+    /// q * r = l^-1 * basis, where covariance = l * transpose(l)
     pub q: DMatrix<f64>,
     pub r: DMatrix<f64>
 }
 
 impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType>
 {
-    /// Returns a basis of the functions of the prior on the training inputs, if the prior was fitted.
-    pub(super) fn prior_basis(&self) -> Option<OrthonormalBasis>
+    /// Returns the functions of the prior on the training inputs, or an error if they are not finite.
+    pub(super) fn prior_functions(&self) -> Result<Option<DMatrix<f64>>, CholeskyError>
     {
-        if !self.is_prior_fitted
-        {
-            return None;
-        }
-        let functions = self.prior.functions(&self.training_inputs.as_matrix())?;
-        let basis = match &self.fitted_prior
-        {
-            // Without redundant functions, the previous transformation stays valid when samples are added.
-            Some(FittedPrior { transformation, .. }) if transformation.is_square() =>
-            {
-                OrthonormalBasis { vectors: functions * transformation,
-                                   transformation: transformation.clone() }
-            }
-            _ => OrthonormalBasis::new(&functions)
-        };
-        Some(basis).filter(|basis| basis.vectors.ncols() > 0)
+        let functions = self.prior.functions(&self.training_inputs.as_matrix());
+        let is_finite = functions.iter().flatten().all(|value| value.is_finite());
+        if is_finite { Ok(functions) } else { Err(CholeskyError) }
+    }
+
+    /// Returns a basis of the functions of the prior on the training inputs, if the prior was fitted.
+    pub(super) fn prior_basis(&self) -> Result<Option<OrthonormalBasis>, CholeskyError>
+    {
+        let functions = if self.is_prior_fitted { self.prior_functions()? } else { None };
+        let basis = functions.map(|functions| OrthonormalBasis::new(&functions));
+        Ok(basis.filter(|basis| basis.vectors.ncols() > 0))
     }
 
     /// Computes the influence of the current covariance on the functions of the prior.
     pub(super) fn make_fitted_prior(&self, basis: &OrthonormalBasis) -> FittedPrior
     {
-        let whitened_basis = self.solve_l(&basis.vectors);
-        let qr = whitened_basis.clone().qr();
-        FittedPrior { transformation: basis.transformation.clone(), whitened_basis, q: qr.q(), r: qr.r() }
+        let qr = self.solve_l(&basis.vectors).qr();
+        FittedPrior { transformation: basis.transformation.clone(), q: qr.q(), r: qr.r() }
     }
 
     /// Returns a matrix `e` such that `transpose(e) * e` is the covariance added to the predictions by the error on the prior.
@@ -57,27 +49,39 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     pub(super) fn prior_deviations(&self, inputs: &DMatrix<f64>, kl: &DMatrix<f64>) -> Option<DMatrix<f64>>
     {
         // formula: transpose(r)^-1 * (transpose(basis(input)) - transpose(basis(train)) * cov(train,train)^-1 * cov(train,input))
-        let FittedPrior { transformation, whitened_basis, r, .. } = self.fitted_prior.as_ref()?;
-        let mut deviations = (self.prior.functions(inputs)? * transformation).transpose();
-        deviations.gemm_tr(-1., whitened_basis, kl, 1.);
-        r.tr_solve_upper_triangular(&deviations)
+        let FittedPrior { transformation, q, r } = self.fitted_prior.as_ref()?;
+        let basis = self.prior.functions(inputs)? * transformation;
+        let mut deviations = r.tr_solve_upper_triangular(&basis.transpose())?;
+        deviations.gemm_tr(-1., q, kl, 1.);
+        Some(deviations)
     }
 
     /// Sets the weights of the prior to their most likely value, given the covariance of the training outputs.
     /// This is known as [generalized least squares](https://en.wikipedia.org/wiki/Generalized_least_squares).
+    ///
+    /// The model is unchanged after an error.
     pub(super) fn fit_prior_weights(&mut self, fitted_prior: &FittedPrior) -> Result<(), CholeskyError>
     {
-        let FittedPrior { transformation, q, r, .. } = fitted_prior;
+        let FittedPrior { transformation, q, r } = fitted_prior;
+        let Some(functions) = self.prior_functions()?
+        else
+        {
+            return Ok(());
+        };
         let inputs = self.training_inputs.as_matrix();
         let outputs: DVector<f64> = self.training_outputs.as_vector() + self.prior.prior(&inputs);
         let coefficients =
             r.solve_upper_triangular(&q.tr_mul(&self.solve_l(&outputs))).ok_or(CholeskyError)?;
         let weights = transformation * coefficients;
-        check_outputs(&weights)?;
+        let expected = &functions * &weights;
+        check_outputs(&(&outputs - &expected))?;
+
         self.prior.set_weights(&weights);
-        let residuals = outputs - self.prior.prior(&inputs);
-        check_outputs(&residuals)?;
-        self.training_outputs.assign(&residuals);
+        let prior_outputs = self.prior.prior(&inputs);
+        let rounding_errors = functions.abs() * weights.abs() * 1e-8;
+        assert!((0..expected.nrows()).all(|i| (prior_outputs[i] - expected[i]).abs() <= rounding_errors[i]),
+                "The outputs of the prior should be equal to `functions * weights`.");
+        self.training_outputs.assign(&(outputs - prior_outputs));
         Ok(())
     }
 }

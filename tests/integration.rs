@@ -1608,7 +1608,7 @@ fn fitted_prior_follows_the_samples_and_the_kernel()
     }
 
     let mut gp = train(40, SquaredExp::new(0.1, 5.));
-    gp.set_kernel(kernel);
+    gp.set_kernel(kernel, 0.3);
     check_same_predictions(&gp, &expected);
 
     let mut gp = train(40, kernel);
@@ -1658,4 +1658,133 @@ fn kernel_that_overlaps_the_prior_is_fitted()
             assert!(result.is_ok(), "seed {seed}");
         }
     }
+}
+
+#[test]
+fn failed_updates_of_a_fitted_prior_have_no_effect()
+{
+    use friedrich::kernel::SquaredExp;
+    use friedrich::prior::{LinearPrior, Prior};
+    let inputs: Vec<_> = (0..20).map(|i| vec![0.1 * i as f64, (i as f64).sin()]).collect();
+    let outputs: Vec<_> = inputs.iter().map(|x| 1. + 0.5 * x[0] + 0.5 * x[1] + (5. * x[0]).sin()).collect();
+    let mut gp = GaussianProcess::builder(inputs, outputs).set_prior(LinearPrior::default(2))
+                                                          .fit_prior()
+                                                          .fit_kernel()
+                                                          .train();
+    let new_inputs = vec![vec![1., 1.], vec![30., -30.]];
+    let expected = gp.predict_mean_variance(&new_inputs);
+    for (input, output) in
+        [(vec![1., 1e200], 1.), (vec![1., f64::MAX], 1.), (vec![1., 1.], f64::MAX), (vec![1., f64::NAN], 1.)]
+    {
+        let mut updated = gp.clone();
+        let is_updated = updated.try_add_samples(&input, &output).is_ok();
+        assert!(updated.predict(&new_inputs).iter().all(|prediction| prediction.is_finite()));
+        assert_eq!(is_updated, updated.predict_mean_variance(&new_inputs) != expected, "{input:?} {output}");
+    }
+    assert!(gp.clone().try_add_samples(&vec![1., 1.], &f64::MAX).is_err());
+
+    // The covariance is so small that its inverse is infinite.
+    assert!(gp.try_set_kernel(SquaredExp::new(1., 1e-320), 0.).is_err());
+    assert_eq!(gp.predict_mean_variance(&new_inputs), expected);
+    let prior = LinearPrior::default(2);
+    assert!(gp.try_set_parameters(prior, SquaredExp::new(1., f64::NAN), 0.1).is_err());
+    assert_eq!(gp.predict_mean_variance(&new_inputs), expected);
+
+    gp.add_samples(&vec![2.5, 0.3], &1.);
+    assert!(gp.predict(&vec![1., 1.]).is_finite());
+}
+
+/// The prior `offset + sum(weights[i] * x^i)`.
+struct PolynomialPrior
+{
+    weights: nalgebra::DVector<f64>,
+    offset: f64,
+    is_reversed: bool
+}
+
+impl PolynomialPrior
+{
+    fn new(nb_weights: usize, offset: f64, is_reversed: bool) -> Self
+    {
+        PolynomialPrior { weights: nalgebra::DVector::zeros(nb_weights), offset, is_reversed }
+    }
+}
+
+impl friedrich::prior::Prior for PolynomialPrior
+{
+    fn default(_input_dimension: usize) -> Self
+    {
+        PolynomialPrior::new(5, 0., false)
+    }
+
+    fn prior<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &friedrich::SMatrix<S>) -> nalgebra::DVector<f64>
+    {
+        (self.functions(inputs).unwrap() * &self.weights).add_scalar(self.offset)
+    }
+
+    fn functions<S: Storage<f64, Dyn, Dyn>>(&self,
+                                            inputs: &friedrich::SMatrix<S>)
+                                            -> Option<nalgebra::DMatrix<f64>>
+    {
+        let power = |input: f64, i: usize| input.powi(i as i32);
+        Some(nalgebra::DMatrix::from_fn(inputs.nrows(), self.weights.nrows(), |row, i| {
+                 power(inputs[(row, 0)], i)
+             }))
+    }
+
+    fn set_weights(&mut self, weights: &nalgebra::DVector<f64>)
+    {
+        self.weights.copy_from(weights);
+        if self.is_reversed
+        {
+            self.weights.as_mut_slice().reverse();
+        }
+    }
+}
+
+#[test]
+fn fitted_prior_supports_samples_that_are_far_from_the_first_ones()
+{
+    let kernel = friedrich::kernel::SquaredExp::new(1., 1.);
+    let output = |x: &Vec<f64>| 1. + (x[0] / 10.).powi(2) + x[0].sin();
+    let start: Vec<_> = (0..5).map(|i| vec![2e-3 * i as f64]).collect();
+    let next: Vec<_> = (0..30).map(|i| vec![-10. + 0.7 * i as f64]).collect();
+    let train = |inputs: Vec<Vec<f64>>| {
+        let outputs = inputs.iter().map(output).collect();
+        GaussianProcess::builder(inputs, outputs).set_kernel(kernel)
+                                                 .set_noise(0.1)
+                                                 .set_prior(PolynomialPrior::new(5, 0., false))
+                                                 .fit_prior()
+                                                 .train()
+    };
+    let mut gp = train(start.clone());
+    gp.add_samples(&next, &next.iter().map(output).collect());
+    let expected = train([start, next].concat());
+    for x in [0.5, 12., 20.]
+    {
+        let (mean, variance): (f64, f64) = gp.predict_mean_variance(&vec![x]);
+        let (expected_mean, expected_variance): (f64, f64) = expected.predict_mean_variance(&vec![x]);
+        assert!((mean - expected_mean).abs() < 1e-5, "{x}: {mean} instead of {expected_mean}");
+        assert!((variance / expected_variance - 1.).abs() < 1e-6, "{x}: {variance} {expected_variance}");
+    }
+}
+
+#[test]
+#[should_panic(expected = "should be equal to `functions * weights`")]
+fn prior_with_a_fixed_part_is_rejected()
+{
+    let (inputs, outputs) = make_noisy_sine();
+    GaussianProcess::builder(inputs, outputs).set_prior(PolynomialPrior::new(2, 10., false))
+                                             .fit_prior()
+                                             .train();
+}
+
+#[test]
+#[should_panic(expected = "should be equal to `functions * weights`")]
+fn prior_that_mixes_its_weights_is_rejected()
+{
+    let (inputs, outputs) = make_noisy_sine();
+    GaussianProcess::builder(inputs, outputs).set_prior(PolynomialPrior::new(2, 0., true))
+                                             .fit_prior()
+                                             .train();
 }

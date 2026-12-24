@@ -197,7 +197,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         self.kernel.set_parameters(&new_parameters[..noise_index]);
         self.noise = new_parameters[noise_index];
-        let is_usable = self.retrain().is_ok() && (!was_valid || self.is_covariance_valid());
+        let is_trained = self.make_cholesky().map(|cholesky| self.covmat_cholesky = cholesky).is_ok();
+        let is_usable = is_trained && (!was_valid || self.is_covariance_valid());
         let new_likelihood = is_usable.then(|| self.fit_likelihood(basis)).filter(|&l| l > likelihood);
         if new_likelihood.is_none()
         {
@@ -270,7 +271,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let start: Vec<_> = self.kernel.get_parameters().iter().map(|p| p + 0.).collect();
         self.kernel.set_parameters(&start);
 
-        let basis = self.prior_basis();
+        let basis = self.prior_basis()?;
         let basis = basis.as_ref();
         let mut likelihood = self.fit_likelihood(basis);
         let largest_variance =
@@ -366,7 +367,7 @@ mod tests
                                                                          .set_prior(LinearPrior::default(2))
                                                                          .train();
             gp.is_prior_fitted = is_prior_fitted;
-            let basis = gp.prior_basis();
+            let basis = gp.prior_basis().unwrap();
             assert_eq!(basis.is_some(), is_prior_fitted);
             let parameters = gp.get_all_parameters();
             let (gradient, _, _) = gp.likelihood_derivatives(&parameters, basis.as_ref());
@@ -377,7 +378,7 @@ mod tests
                     new_parameters[p] *= step.exp();
                     gp.kernel.set_parameters(&new_parameters[..2]);
                     gp.noise = new_parameters[2];
-                    gp.retrain().unwrap();
+                    gp.covmat_cholesky = gp.make_cholesky().unwrap();
                     gp.fit_likelihood(basis.as_ref())
                 };
                 let expected = (likelihood_after(1e-4) - likelihood_after(-1e-4)) / 2e-4;
