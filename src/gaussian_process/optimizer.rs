@@ -183,7 +183,26 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         noise_variance * alpha.norm_squared() <= 1.5 * outputs.dot(&alpha)
     }
 
+    /// Returns the largest variance that the kernel gives to a training input.
+    fn largest_variance(&self) -> f64
+    {
+        self.training_inputs.as_matrix().row_iter().map(|x| self.kernel.kernel(&x, &x)).fold(0., f64::max)
+    }
+
+    /// Raises the noise to the smallest value that the fit can use, a noise of zero is not modified.
+    ///
+    /// The rounding errors of the covariance are proportional to the variance of the kernel, they must stay small compared to the noise.
+    /// Without this minimum, the likelihood can increase forever: with a large length scale and a huge amplitude, a smooth kernel becomes a polynomial.
+    fn raise_noise_to_minimum(&mut self)
+    {
+        if self.noise > 0.
+        {
+            self.noise = self.noise.max(1e-6 * self.largest_variance().sqrt());
+        }
+    }
+
     /// Switches to new parameters, the last one is the noise, if they improve the likelihood.
+    /// The noise is raised if it is too small.
     /// Returns the new likelihood or `None`, the model is then unchanged.
     fn try_improve(&mut self,
                    new_parameters: &[f64],
@@ -198,6 +217,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         self.kernel.set_parameters(&new_parameters[..noise_index]);
         self.noise = new_parameters[noise_index];
+        self.raise_noise_to_minimum();
         let is_trained = self.make_cholesky().map(|cholesky| self.covmat_cholesky = cholesky).is_ok();
         let is_usable = is_trained && (!was_valid || self.is_covariance_valid());
         let new_likelihood = is_usable.then(|| self.fit_likelihood(basis)).filter(|&l| l > likelihood);
@@ -299,7 +319,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     ///
     /// A noise of zero is not modified.
     ///
-    /// The likelihood never decreases.
+    /// The likelihood never decreases, unless the initial noise is so small that rounding errors dominate.
     pub(super) fn optimize_parameters(&mut self,
                                       max_iter: usize,
                                       tolerance: f64,
@@ -320,13 +340,26 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let start: Vec<_> = self.kernel.get_parameters().iter().map(|p| p + 0.).collect();
         self.kernel.set_parameters(&start);
 
+        let previous_noise = self.noise;
+        self.raise_noise_to_minimum();
+        if self.noise != previous_noise
+        {
+            match self.make_cholesky()
+            {
+                Ok(cholesky) => self.covmat_cholesky = cholesky,
+                Err(error) =>
+                {
+                    self.noise = previous_noise;
+                    return Err(error);
+                }
+            }
+        }
+
         let basis = self.prior_basis()?;
         let basis = basis.as_ref();
         let mut likelihood = self.fit_likelihood(basis);
-        let largest_variance =
-            self.covmat_cholesky.l().row_iter().map(|row| row.norm_squared()).fold(0., f64::max);
         let default_noise = 0.1 * output_variance(&self.training_outputs.as_vector()).sqrt();
-        if self.noise > 0. && default_noise > 0. && self.noise * self.noise < 1e-10 * largest_variance
+        if self.noise > 0. && default_noise > 0. && self.noise * self.noise < 1e-10 * self.largest_variance()
         {
             // The steps cannot escape from a noise that is so small that rounding errors dominate.
             let mut new_parameters = self.get_all_parameters();
@@ -380,7 +413,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             if let Some(new_likelihood) = self.try_improve(&new_parameters, basis, likelihood)
             {
                 likelihood = new_likelihood;
-                parameters = new_parameters;
+                parameters = self.get_all_parameters();
                 (gradient, curvature, scales) = self.likelihood_derivatives(&parameters, basis);
                 max_step = (max_step * 3.).min(1.);
             }

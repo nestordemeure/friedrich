@@ -1934,3 +1934,40 @@ fn fast_oscillations_are_not_mistaken_for_noise()
         }
     }
 }
+
+#[test]
+fn rounding_errors_do_not_dominate_a_fitted_model()
+{
+    use friedrich::kernel::Matern2;
+    use friedrich::prior::LinearPrior;
+    // Without a limit, the best kernel for a quadratic function is infinitely large.
+    let coordinate = |i: usize, step: f64| (i as f64 * step).fract() * 6. - 3.;
+    let input = |i| vec![coordinate(i, 0.7548776662466927), coordinate(i, 0.5698402909980532)];
+    let tests: Vec<_> = (500..550).map(input).collect();
+    for noise in [0., 0.01, 0.7]
+    {
+        let inputs: Vec<_> = (1..=120).map(input).collect();
+        let outputs: Vec<_> =
+            inputs.iter()
+                  .enumerate()
+                  .map(|(i, x)| {
+                      x[0] * x[0] + x[0] * x[1] - 0.5 * x[1] * x[1] + noise * (i as f64 * 7.3).sin()
+                  })
+                  .collect();
+        let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(Matern2::default())
+                                                              .set_prior(LinearPrior::default(2))
+                                                              .fit_kernel()
+                                                              .fit_prior()
+                                                              .train();
+        let (means, variances) = gp.predict_mean_variance(&tests);
+        // A sample equal to its prediction gives no information on the other outputs.
+        let sample = vec![0.1, 0.2];
+        let output: f64 = gp.predict(&sample);
+        gp.add_samples(&sample, &output);
+        for ((mean, variance), new_mean) in means.iter().zip(&variances).zip(gp.predict(&tests))
+        {
+            let change = (mean - new_mean).abs() / variance.sqrt();
+            assert!(change < 0.03, "noise {noise}: changed by {change} standard deviations");
+        }
+    }
+}
