@@ -2054,7 +2054,7 @@ fn predictions_of_a_large_model_do_not_depend_on_the_order_of_the_samples()
     for i in 0..tests.len()
     {
         let change = (means[i] - new_means[i]).abs() / variances[i].sqrt();
-        assert!(change < 0.015, "changed by {change} standard deviations");
+        assert!(change < 0.01, "changed by {change} standard deviations");
         let ratio = new_variances[i] / variances[i];
         assert!((ratio - 1.).abs() < 0.03, "variance multiplied by {ratio}");
         let ratio = covariance[(i, i)] / variances[i];
@@ -2077,4 +2077,16 @@ fn constructors_give_the_same_predictions()
                                                                  .set_noise(0.03)
                                                                  .train();
     assert_eq!(gp.predict(&inputs), built.predict(&inputs));
+}
+
+#[test]
+fn variance_of_an_exact_sample_is_not_negative()
+{
+    use friedrich::kernel::SquaredExp;
+    let gp = GaussianProcess::builder(vec![vec![0.], vec![5.]], vec![1., 2.]).set_kernel(SquaredExp::new(1.,
+                                                                                                         1.))
+                                                                             .set_noise(0.)
+                                                                             .train();
+    let variance: f64 = gp.predict_variance(&vec![0.]);
+    assert!(variance.is_sign_positive() && variance < 1e-10, "{variance}");
 }

@@ -243,6 +243,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     }
 
     /// Creates a new gaussian process, `sample_noises` is the known noise of each sample.
+    /// The weights must be computed before the first prediction.
     fn with_sample_noises(prior: PriorType,
                           kernel: KernelType,
                           noise: f64,
@@ -265,7 +266,6 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let covmat_cholesky = make_cholesky_cov_matrix(&training_inputs.as_matrix(), &kernel, |i| {
             noise_variance(noise, &sample_noises, i)
         })?;
-        let weights = covmat_cholesky.solve(&training_outputs.as_vector());
         Ok(GaussianProcess { prior,
                              kernel,
                              noise,
@@ -273,7 +273,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                              training_inputs,
                              training_outputs,
                              covmat_cholesky,
-                             weights,
+                             weights: DVector::zeros(0),
                              is_prior_fitted: false,
                              fitted_prior: None })
     }

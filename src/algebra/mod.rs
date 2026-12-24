@@ -77,20 +77,15 @@ pub fn compensated_dot<S1: Storage<f64, Dyn, U1>, S2: Storage<f64, Dyn, U1>>(val
 
 /// Computes `matrix - transpose(factor) * factor`, where `factor` is `l^-1 * cov(train,input)`.
 ///
-/// The first rows of the factor contain the largest values, which cancel out with the matrix.
-/// They are subtracted a few at a time, as the rounding errors of a single product would be proportional to these values.
+/// The factor contains large values that cancel out with the matrix, most of them are usually in its first rows.
+/// The rows are subtracted a few at a time, as the rounding errors of a single product would be proportional to these values.
 pub fn subtract_product(matrix: &mut DMatrix<f64>, factor: &DMatrix<f64>)
 {
     let nb_rows = factor.nrows();
     let mut start = 0;
     while start < nb_rows
     {
-        let step = match start
-        {
-            0..32 => 1,
-            32..128 => 8,
-            _ => 256
-        };
+        let step = if start < 32 { 1 } else { 16 };
         let rows = factor.rows(start, step.min(nb_rows - start));
         // `gemm_tr` is slower than a product for large matrices.
         matrix.gemm(-1., &rows.transpose(), &rows, 1.);
@@ -338,7 +333,7 @@ mod tests
     #[test]
     fn subtract_product_matches_nalgebra()
     {
-        for n in [0, 1, 31, 32, 33, 127, 130, 128 + 256, 500]
+        for n in [0, 1, 31, 32, 33, 48, 49, 500]
         {
             let factor = DMatrix::from_fn(n, 7, |i, j| ((i * 7 + j) as f64).sin());
             let mut matrix = DMatrix::from_element(7, 7, 2.);
