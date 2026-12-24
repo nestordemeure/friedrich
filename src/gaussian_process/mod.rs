@@ -40,8 +40,9 @@
 //!
 //! Use the [`GaussianProcess::builder`] method to choose the kernel, the prior and the noise.
 
-use crate::algebra::{add_rows_cholesky_cov_matrix, make_cholesky_cov_matrix, make_covariance_matrix, EMatrix,
-                 EVector};
+use accurate::dot::{traits::DotAccumulator, Dot2};
+use crate::algebra::{add_rows_cholesky_cov_matrix, compensated_dot, make_cholesky_cov_matrix,
+                 make_covariance_matrix, EMatrix, EVector};
 pub use crate::algebra::CholeskyError;
 use crate::conversion::Input;
 use crate::parameters::{kernel, kernel::Kernel, prior, prior::Prior};
@@ -612,7 +613,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         let variances = inputs.row_iter()
                               .zip(kl.column_iter())
-                              .map(|(row, col)| self.kernel.kernel(&row, &row) - col.norm_squared())
+                              .map(|(row, col)| -compensated_dot(-self.kernel.kernel(&row, &row), &col, &col))
                               // Rounding errors can give a negative value, a NaN is kept.
                               .map(|variance| if variance < 0. { 0. } else { variance });
         let mut variances = DVector::from_iterator(inputs.nrows(), variances);
@@ -630,7 +631,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     fn mean_from_covariance(&self, inputs: &DMatrix<f64>, cov_train_inputs: &DMatrix<f64>) -> DVector<f64>
     {
         let mut mean = self.prior.prior(inputs);
-        mean.gemv_tr(1f64, cov_train_inputs, &self.weights, 1f64);
+        for (mean, covariances) in mean.iter_mut().zip(cov_train_inputs.column_iter())
+        {
+            *mean = compensated_dot(*mean, &covariances, &self.weights);
+        }
         mean
     }
 
@@ -806,8 +810,46 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             self.fit_prior_weights(fitted_prior)?;
         }
         self.fitted_prior = fitted_prior;
-        self.weights = self.covmat_cholesky.solve(&self.training_outputs.as_vector());
+        self.weights = self.make_weights();
         Ok(())
+    }
+
+    /// Computes `cov(train,train)^-1 * output`.
+    ///
+    /// The rounding errors of the decomposition are corrected with one step of [iterative refinement](https://en.wikipedia.org/wiki/Iterative_refinement).
+    fn make_weights(&self) -> DVector<f64>
+    {
+        let outputs = self.training_outputs.as_vector();
+        let mut weights = self.covmat_cholesky.solve(&outputs);
+
+        // formula: residuals = output - cov(train,train) * weights
+        let inputs = self.training_inputs.as_matrix();
+        let mut residuals: Vec<Dot2<f64>> = outputs.iter().map(|&output| Dot2::from(output)).collect();
+        for (col, x) in inputs.row_iter().enumerate()
+        {
+            for (row, y) in inputs.row_iter().enumerate().skip(col)
+            {
+                let covariance = self.kernel.kernel(&x, &y);
+                residuals[row] = residuals[row].clone() + (-covariance, weights[col]);
+                if row != col
+                {
+                    // This coefficient is present two times, as the matrix is symmetric.
+                    residuals[col] = residuals[col].clone() + (-covariance, weights[row]);
+                }
+            }
+            // The sum of the noise and the variance would be rounded.
+            let noise = noise_variance(self.noise, &self.sample_noises, col);
+            residuals[col] = residuals[col].clone() + (-noise, weights[col]);
+        }
+        let residuals = DVector::from_iterator(weights.nrows(), residuals.into_iter().map(|r| r.dot()));
+
+        // The correction is large if a jitter was added to the covariance matrix, it would then cancel the jitter.
+        let correction = self.covmat_cholesky.solve(&residuals);
+        if correction.norm() < 0.1 * weights.norm()
+        {
+            weights += correction;
+        }
+        weights
     }
 
     /// Changes the Cholesky decomposition and updates the predictions.

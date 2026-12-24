@@ -63,7 +63,7 @@ impl<KernelType: Kernel, PriorType: Prior> TryFrom<SavedGaussianProcess<KernelTy
                                        is_prior_fitted: saved.is_prior_fitted,
                                        fitted_prior: None };
         // Computes the values that are not in the file.
-        gp.weights = gp.covmat_cholesky.solve(&gp.training_outputs.as_vector());
+        gp.weights = gp.make_weights();
         let basis = gp.prior_basis().map_err(|_| "the functions of the prior are not finite")?;
         gp.fitted_prior = basis.map(|basis| gp.make_fitted_prior(&basis));
         Ok(gp)

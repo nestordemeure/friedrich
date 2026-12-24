@@ -10,6 +10,7 @@ pub use extendable_matrix::{EMatrix, EVector};
 pub use orthonormal::OrthonormalBasis;
 
 use crate::parameters::kernel::Kernel;
+use accurate::dot::{traits::DotAccumulator, Dot2};
 use nalgebra::{storage::Storage, Cholesky, DMatrix, DVector, Dyn, Matrix, ViewStorage, U1};
 
 //-----------------------------------------------------------------------------
@@ -58,6 +59,21 @@ impl std::fmt::Display for CholeskyError
 }
 
 impl std::error::Error for CholeskyError {}
+
+/// Computes `value + transpose(x) * y` with a compensation of the rounding errors.
+///
+/// The result is as precise as if the precision was doubled, which matters when large products cancel out.
+/// See [Accurate Sum and Dot Product](https://doi.org/10.1137/030601818).
+pub fn compensated_dot<S1: Storage<f64, Dyn, U1>, S2: Storage<f64, Dyn, U1>>(value: f64,
+                                                                             x: &SVector<S1>,
+                                                                             y: &SVector<S2>)
+                                                                             -> f64
+{
+    let products = x.iter().copied().zip(y.iter().copied());
+    let result = Dot2::from(value).absorb(products).dot();
+    // The compensation overflows before the products do.
+    if result.is_finite() { result } else { value + x.dot(y) }
+}
 
 /// Returns true if all the values are identical, up to rounding errors.
 pub fn is_constant<S: Storage<f64, Dyn, U1>>(values: &SVector<S>) -> bool
@@ -243,6 +259,17 @@ pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(choles
 mod tests
 {
     use super::*;
+
+    #[test]
+    fn compensated_dot_is_precise_and_does_not_overflow()
+    {
+        let x = DVector::from_vec(vec![1e10 + 1., 1e10, 3.]);
+        let y = DVector::from_vec(vec![1e10 - 1., -1e10, 1.]);
+        // (1e10 + 1) * (1e10 - 1) - 1e20 = -1
+        assert_eq!(compensated_dot(0.5, &x, &y), 2.5);
+        let large = DVector::from_vec(vec![1e305, 1e305]);
+        assert_eq!(compensated_dot(0., &large, &DVector::from_vec(vec![1., 2.])), 3e305);
+    }
 
     #[test]
     fn inverse_cholesky_matches_nalgebra()

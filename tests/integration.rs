@@ -2022,3 +2022,39 @@ fn a_precise_sample_does_not_block_the_fit()
         assert!((ls - expected).abs() < 0.1 * expected, "noise {noise}: {ls} instead of {expected}");
     }
 }
+
+#[test]
+fn predictions_of_a_large_model_do_not_depend_on_the_order_of_the_samples()
+{
+    use friedrich::kernel::SquaredExp;
+    use friedrich::prior::LinearPrior;
+    // The variance of the kernel is 1e12 times the variance of the noise.
+    let coordinate = |i: usize, step: f64| (i as f64 * step).fract() * 6. - 3.;
+    let input = |i| vec![coordinate(i, 0.7548776662466927), coordinate(i, 0.5698402909980532)];
+    let tests: Vec<_> = (1000..1050).map(input).collect();
+    let mut samples: Vec<_> = (1..=600).map(|i| {
+                                           let x = input(i);
+                                           let y = x[0] * x[0] + x[0] * x[1] + 0.03 * (i as f64 * 7.3).sin();
+                                           (x, y)
+                                       })
+                                       .collect();
+    let mut predict = || {
+        samples.reverse();
+        let (inputs, outputs): (Vec<_>, Vec<_>) = samples.iter().cloned().unzip();
+        GaussianProcess::builder(inputs, outputs).set_kernel(SquaredExp::new(200., 9e8))
+                                                 .set_noise(0.03)
+                                                 .set_prior(LinearPrior::default(2))
+                                                 .fit_prior()
+                                                 .train()
+                                                 .predict_mean_variance(&tests)
+    };
+    let (means, variances) = predict();
+    let (new_means, new_variances) = predict();
+    for i in 0..tests.len()
+    {
+        let change = (means[i] - new_means[i]).abs() / variances[i].sqrt();
+        assert!(change < 0.03, "changed by {change} standard deviations");
+        let ratio = new_variances[i] / variances[i];
+        assert!((ratio - 1.).abs() < 0.03, "variance multiplied by {ratio}");
+    }
+}
