@@ -120,6 +120,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     /// It corresponds to the standard deviation of the noise in the outputs of the training set.
     ///
     /// A noise of zero is not modified by the fit, use it if the outputs are exact.
+    /// The rounding errors can then be larger than the predicted uncertainty, use a small noise to avoid it.
     pub fn set_noise(self, noise: f64) -> Self
     {
         assert!(noise >= 0.,

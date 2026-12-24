@@ -13,13 +13,19 @@
 //! The exceptions are the parameters that are zero or that can change sign.
 
 use chrono::Utc;
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{DMatrix, DVector, RowDVector};
 use std::time::Duration;
 
 use super::fitted_prior::FittedPrior;
 use super::GaussianProcess;
 use crate::algebra::{inverse_cholesky, output_variance, CholeskyError, OrthonormalBasis};
 use crate::parameters::{kernel::Kernel, prior::Prior};
+
+/// Smallest variance of the noise that the fit can use, as a fraction of the largest variance of the kernel.
+///
+/// The rounding errors of the covariance are proportional to the variance of the kernel, they must stay small compared to the noise.
+/// Without this minimum, the likelihood can increase forever: with a large length scale and a huge amplitude, a smooth kernel becomes a polynomial.
+const MINIMUM_NOISE_RATIO: f64 = 1e-12;
 
 /// Computes the step that maximizes a quadratic approximation of the likelihood, reduced by a damping.
 /// Returns an error if a value is not finite.
@@ -127,6 +133,24 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         products.set_column(noise_index, &(&alpha * noise_gradient));
         traces[noise_index] = cov_inv.trace() * noise_gradient;
 
+        // At its minimum, the noise follows the variance of the kernel.
+        let is_noise_minimal = self.noise > 0. && self.noise <= 1.0001 * self.minimum_noise();
+        if is_noise_minimal && products.column(noise_index).dot(&alpha) < traces[noise_index]
+        {
+            // gradient(K, p) = dp + ratio * gradient(largest variance, p) * Id
+            let input = self.largest_variance_input();
+            for (p, gradient) in self.kernel.gradient(&input, &input).into_iter().enumerate()
+            {
+                let gradient = MINIMUM_NOISE_RATIO * gradient * scales[p];
+                products.column_mut(p).axpy(gradient, &alpha, 1.);
+                traces[p] += gradient * cov_inv.trace();
+            }
+            products.column_mut(noise_index).fill(0.);
+            traces[noise_index] = 0.;
+            // The next noise is then the minimum for the new kernel.
+            scales[noise_index] = f64::MIN_POSITIVE;
+        }
+
         let mut gradient = (products.tr_mul(&alpha) - traces) / 2.;
         for (p, &parameter) in parameters.iter().enumerate()
         {
@@ -183,22 +207,20 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         noise_variance * alpha.norm_squared() <= 1.5 * outputs.dot(&alpha)
     }
 
-    /// Returns the largest variance that the kernel gives to a training input.
-    fn largest_variance(&self) -> f64
+    /// Returns the training input that has the largest variance according to the kernel.
+    fn largest_variance_input(&self) -> RowDVector<f64>
     {
-        self.training_inputs.as_matrix().row_iter().map(|x| self.kernel.kernel(&x, &x)).fold(0., f64::max)
+        let inputs = self.training_inputs.as_matrix();
+        let variance = |row: usize| self.kernel.kernel(&inputs.row(row), &inputs.row(row));
+        let row = (0..inputs.nrows()).max_by(|&i, &j| variance(i).total_cmp(&variance(j)));
+        inputs.row(row.expect("The training requires at least one sample.")).into_owned()
     }
 
-    /// Raises the noise to the smallest value that the fit can use, a noise of zero is not modified.
-    ///
-    /// The rounding errors of the covariance are proportional to the variance of the kernel, they must stay small compared to the noise.
-    /// Without this minimum, the likelihood can increase forever: with a large length scale and a huge amplitude, a smooth kernel becomes a polynomial.
-    fn raise_noise_to_minimum(&mut self)
+    /// Returns the smallest noise that the fit can use with the current kernel.
+    fn minimum_noise(&self) -> f64
     {
-        if self.noise > 0.
-        {
-            self.noise = self.noise.max(1e-6 * self.largest_variance().sqrt());
-        }
+        let input = self.largest_variance_input();
+        (MINIMUM_NOISE_RATIO * self.kernel.kernel(&input, &input)).sqrt()
     }
 
     /// Switches to new parameters, the last one is the noise, if they improve the likelihood.
@@ -212,14 +234,23 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         let previous_parameters = self.get_all_parameters();
         let previous_cholesky = self.covmat_cholesky.clone();
+        let previous_minimum = self.minimum_noise();
         let was_valid = self.is_covariance_valid();
         let noise_index = self.kernel.nb_parameters();
 
         self.kernel.set_parameters(&new_parameters[..noise_index]);
         self.noise = new_parameters[noise_index];
-        self.raise_noise_to_minimum();
+        let minimum = self.minimum_noise();
+        if self.noise > 0.
+        {
+            self.noise = self.noise.max(minimum);
+        }
+        // The noises given by the user cannot be raised, a kernel with a variance that is too large for them is rejected.
+        let sample_noise = self.sample_noises.as_ref().map_or(0., |noises| noises.min());
+        let is_noise_known = self.noise == 0. && sample_noise > 0.;
+        let is_too_large = is_noise_known && minimum > sample_noise.max(previous_minimum);
         let is_trained = self.make_cholesky().map(|cholesky| self.covmat_cholesky = cholesky).is_ok();
-        let is_usable = is_trained && (!was_valid || self.is_covariance_valid());
+        let is_usable = is_trained && !is_too_large && (!was_valid || self.is_covariance_valid());
         let new_likelihood = is_usable.then(|| self.fit_likelihood(basis)).filter(|&l| l > likelihood);
         if new_likelihood.is_none()
         {
@@ -341,9 +372,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         self.kernel.set_parameters(&start);
 
         let previous_noise = self.noise;
-        self.raise_noise_to_minimum();
-        if self.noise != previous_noise
+        if self.noise > 0. && self.noise < self.minimum_noise()
         {
+            self.noise = self.minimum_noise();
             match self.make_cholesky()
             {
                 Ok(cholesky) => self.covmat_cholesky = cholesky,
@@ -359,7 +390,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let basis = basis.as_ref();
         let mut likelihood = self.fit_likelihood(basis);
         let default_noise = 0.1 * output_variance(&self.training_outputs.as_vector()).sqrt();
-        if self.noise > 0. && default_noise > 0. && self.noise * self.noise < 1e-10 * self.largest_variance()
+        if self.noise > 0. && default_noise > 0. && self.noise < 10. * self.minimum_noise()
         {
             // The steps cannot escape from a noise that is so small that rounding errors dominate.
             let mut new_parameters = self.get_all_parameters();
@@ -406,7 +437,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                                        }
                                                        else
                                                        {
-                                                           parameter * step.exp()
+                                                           scales[p] * step.exp()
                                                        }
                                                    })
                                                    .collect();

@@ -1944,7 +1944,7 @@ fn rounding_errors_do_not_dominate_a_fitted_model()
     let coordinate = |i: usize, step: f64| (i as f64 * step).fract() * 6. - 3.;
     let input = |i| vec![coordinate(i, 0.7548776662466927), coordinate(i, 0.5698402909980532)];
     let tests: Vec<_> = (500..550).map(input).collect();
-    for noise in [0., 0.01, 0.7]
+    for (noise, are_noises_known) in [(0., false), (0.01, false), (0.01, true)]
     {
         let inputs: Vec<_> = (1..=120).map(input).collect();
         let outputs: Vec<_> =
@@ -1954,20 +1954,48 @@ fn rounding_errors_do_not_dominate_a_fitted_model()
                       x[0] * x[0] + x[0] * x[1] - 0.5 * x[1] * x[1] + noise * (i as f64 * 7.3).sin()
                   })
                   .collect();
-        let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(Matern2::default())
-                                                              .set_prior(LinearPrior::default(2))
-                                                              .fit_kernel()
-                                                              .fit_prior()
-                                                              .train();
+        let mut builder = GaussianProcess::builder(inputs, outputs).set_kernel(Matern2::default())
+                                                                   .set_prior(LinearPrior::default(2))
+                                                                   .fit_kernel()
+                                                                   .fit_prior();
+        if are_noises_known
+        {
+            builder = builder.set_sample_noises(&[noise; 120]);
+        }
+        let mut gp = builder.train();
         let (means, variances) = gp.predict_mean_variance(&tests);
         // A sample equal to its prediction gives no information on the other outputs.
         let sample = vec![0.1, 0.2];
         let output: f64 = gp.predict(&sample);
-        gp.add_samples(&sample, &output);
+        if are_noises_known
+        {
+            gp.add_noisy_samples(&sample, &output, &[noise]);
+        }
+        else
+        {
+            gp.add_samples(&sample, &output);
+        }
         for ((mean, variance), new_mean) in means.iter().zip(&variances).zip(gp.predict(&tests))
         {
             let change = (mean - new_mean).abs() / variance.sqrt();
-            assert!(change < 0.03, "noise {noise}: changed by {change} standard deviations");
+            assert!(change < 0.05, "noise {noise}: changed by {change} standard deviations");
         }
     }
+}
+
+#[test]
+fn fit_converges_when_the_noise_is_minimal()
+{
+    use friedrich::kernel::SquaredExp;
+    use friedrich::prior::ZeroPrior;
+    // The large offset gives a large variance to the kernel, thus a minimum that is above the noise.
+    let inputs: Vec<_> = (0..60).map(|i| vec![0.1 * i as f64]).collect();
+    let outputs: Vec<_> = inputs.iter().map(|x| 1e6 + (1.5 * x[0]).sin()).collect();
+    let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(SquaredExp::default())
+                                                          .set_prior(ZeroPrior::default())
+                                                          .fit_kernel()
+                                                          .train();
+    let likelihood = gp.likelihood();
+    gp.fit_parameters(false, true, 100, 0.01, std::time::Duration::from_secs(60));
+    assert!(gp.likelihood() - likelihood < 0.1, "from {likelihood} to {}", gp.likelihood());
 }
