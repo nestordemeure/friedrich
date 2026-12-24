@@ -145,7 +145,7 @@ pub fn make_cholesky(matrix: DMatrix<f64>,
                      -> Result<Cholesky<f64, Dyn>, CholeskyError>
 {
     if let Some(cholesky) =
-        matrix.clone().cholesky().filter(|c| is_well_conditioned(c, variances, variances.nrows()))
+        decompose(matrix.clone()).filter(|c| is_well_conditioned(c, variances, variances.nrows()))
     {
         return Ok(cholesky);
     }
@@ -160,13 +160,50 @@ pub fn make_cholesky(matrix: DMatrix<f64>,
         let mut jittered = matrix.clone();
         jittered.set_diagonal(&(&diagonal + &scales * 10f64.powi(exponent)));
         if let Some(cholesky) =
-            jittered.cholesky().filter(|c| is_well_conditioned(c, variances, variances.nrows()))
+            decompose(jittered).filter(|c| is_well_conditioned(c, variances, variances.nrows()))
         {
             return Ok(cholesky);
         }
     }
 
     Err(CholeskyError)
+}
+
+/// Number of columns that are processed together in the decompositions.
+const BLOCK_SIZE: usize = 64;
+
+/// Computes the Cholesky decomposition of a matrix, block by block, from its lower triangular part.
+/// It is a lot faster than the function of nalgebra for large matrices, as it relies on matrix products.
+fn decompose(mut matrix: DMatrix<f64>) -> Option<Cholesky<f64, Dyn>>
+{
+    // formula: [[a, transpose(b)], [b, c]] = l * transpose(l)
+    // l = [[l_a, 0], [l_b, l_c]]
+    // l_a = cholesky(a)
+    // l_b = b * transpose(l_a)^-1
+    // l_c = cholesky(c - l_b * transpose(l_b))
+    let n = matrix.nrows();
+    for start in (0..n).step_by(BLOCK_SIZE)
+    {
+        let size = BLOCK_SIZE.min(n - start);
+        let end = start + size;
+        let l_a = matrix.view((start, start), (size, size)).into_owned().cholesky()?.unpack();
+        matrix.view_mut((start, start), (size, size)).copy_from(&l_a);
+
+        let mut l_b_transposed = matrix.view((end, start), (n - end, size)).transpose();
+        l_a.solve_lower_triangular_mut(&mut l_b_transposed);
+        let l_b = l_b_transposed.transpose();
+        matrix.view_mut((end, start), (n - end, size)).copy_from(&l_b);
+
+        // Only updates the lower triangular part of c.
+        for col in (end..n).step_by(BLOCK_SIZE)
+        {
+            let nb_cols = BLOCK_SIZE.min(n - col);
+            matrix.view_mut((col, col), (n - col, nb_cols))
+                  .gemm(-1., &l_b.rows(col - end, n - col), &l_b_transposed.columns(col - end, nb_cols), 1.);
+        }
+    }
+    matrix.fill_upper_triangle(0., 1);
+    Some(Cholesky::pack_dirty(matrix))
 }
 
 /// Returns false if a pivot of the decomposition is not finite or is so small that it only contains rounding errors.
@@ -195,7 +232,7 @@ pub fn inverse_cholesky(cholesky: &Cholesky<f64, Dyn>) -> DMatrix<f64>
 fn inverse_lower_triangular(l: &DMatrix<f64>) -> DMatrix<f64>
 {
     let n = l.nrows();
-    if n <= 64
+    if n <= BLOCK_SIZE
     {
         return l.solve_lower_triangular(&DMatrix::identity(n, n)).expect("The matrix is singular.");
     }
@@ -269,6 +306,27 @@ mod tests
         assert_eq!(compensated_dot(0.5, &x, &y), 2.5);
         let large = DVector::from_vec(vec![1e305, 1e305]);
         assert_eq!(compensated_dot(0., &large, &DVector::from_vec(vec![1., 2.])), 3e305);
+    }
+
+    #[test]
+    fn decompose_matches_nalgebra()
+    {
+        for n in [0, 1, 2, 64, 65, 128, 150]
+        {
+            let mut matrix = DMatrix::from_fn(n, n, |i, j| {
+                (-(i as f64 - j as f64).powi(2) / 50.).exp() + if i == j { 0.1 } else { 0. }
+            });
+            let expected = matrix.clone().cholesky().unwrap().l();
+            // The upper triangular part is ignored.
+            matrix.fill_upper_triangle(f64::NAN, 1);
+            let l = decompose(matrix.clone()).unwrap().unpack_dirty();
+            assert!((l - expected).iter().all(|difference| difference.abs() < 1e-12), "size {n}");
+            if n > 0
+            {
+                matrix[(n - 1, n - 1)] = 0.;
+                assert!(decompose(matrix).is_none(), "size {n}");
+            }
+        }
     }
 
     #[test]
