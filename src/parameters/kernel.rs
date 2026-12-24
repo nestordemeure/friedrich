@@ -228,7 +228,7 @@
 //! If your kernel has no such constant, do not implement these functions. In particular:
 //!
 //! - The constant must be close to the variance of the kernel, `kernel(x,x)` is then almost zero. If `kernel(x,x)` is larger than the constant, it is not removed and the precision is the usual one.
-//! - It has no effect if the noise is zero. Use a tiny noise instead.
+//! - It has no effect if the noise is zero. Use a tiny noise instead, such as a millionth of the standard deviation of the outputs.
 //! - A kernel that uses another kernel must also use its constant: the covariance is always the sum of `constant` and `kernel`.
 //!
 //! ### Speed up the computation
@@ -1333,27 +1333,22 @@ impl Default for Polynomial
     }
 }
 
-/// Computes `(c + x)^exponent - c^exponent` for a positive c, without rounding errors when x is small.
+/// Computes `(c + x)^exponent - c^exponent` for a small integer exponent, without rounding errors when x is small.
 #[inline(always)]
 fn power_difference(c: f64, x: f64, exponent: f64) -> f64
 {
-    match small_exponent(exponent)
+    if exponent == 2.
     {
-        Some(2) => x * (2. * c + x),
-        Some(exponent) =>
-        {
-            // formula: (c + x)^(k+1) - c^(k+1) = (c + x) * ((c + x)^k - c^k) + x * c^k
-            let (mut difference, mut power) = (0., 1.);
-            for _ in 0..exponent
-            {
-                difference = (c + x) * difference + x * power;
-                power *= c;
-            }
-            difference
-        }
-        None if x.abs() < 0.5 * c => c.powf(exponent) * (exponent * (x / c).ln_1p()).exp_m1(),
-        None => (c + x).powf(exponent) - c.powf(exponent)
+        return x * (2. * c + x);
     }
+    // formula: (c + x)^(k+1) - c^(k+1) = (c + x) * ((c + x)^k - c^k) + x * c^k
+    let (mut difference, mut power) = (0., 1.);
+    for _ in 0..exponent as usize
+    {
+        difference = (c + x) * difference + x * power;
+        power *= c;
+    }
+    difference
 }
 
 impl Polynomial
@@ -1403,9 +1398,10 @@ impl Kernel for Polynomial
 
     fn constant(&self) -> f64
     {
-        let constant = power(self.c.abs(), self.d);
-        // The formulas without the constant require a c that is not zero.
-        if self.c != 0. && constant.is_normal() { constant } else { 0. }
+        // The kernel is not always a valid covariance if d is not an integer, what is left could then be even less valid.
+        let has_constant = self.d >= 1. && small_exponent(self.d).is_some() && self.c != 0.;
+        let constant = if has_constant { power(self.c.abs(), self.d) } else { 0. };
+        if constant.is_normal() { constant } else { 0. }
     }
 
     fn constant_gradient(&self, gradient: &mut [f64])
@@ -3293,11 +3289,12 @@ mod tests
     fn batches_match_single_computations()
     {
         check_batch("Linear", Linear::new(0.7));
-        for d in [0., 1., 2., 3., 4., 5.]
+        for d in [0., 1., 2., 3., 4., 5., 16., 17.]
         {
             check_batch("Polynomial", Polynomial::new(-0.8, 0.6, d));
         }
         check_batch("Polynomial", Polynomial::new(0.3, 6., 1.7));
+        check_batch("Polynomial", Polynomial::new(0.3, 6., 0.5));
         check_batch("HyperTan", HyperTan::new(-0.4, 0.3));
         check_batch("RationalQuadratic", RationalQuadratic::new(1.4, -1.3, 0.7));
         check_batch("Constant", Constant::new(-0.7));
@@ -3385,9 +3382,6 @@ mod tests
             [("Polynomial", Polynomial::new(1.0, 2.0, 2.0).kernel(&[1e-06], &[1e-06]), 4.000000000001e-12),
              ("Polynomial", Polynomial::new(1.0, 2.0, 3.0).kernel(&[0.001], &[-0.001]), -1.1999994000001e-05),
              ("Polynomial", Polynomial::new(0.5, 4.0, 5.0).kernel(&[0.0001], &[0.01]), 0.00064000016000002),
-             ("Polynomial",
-              Polynomial::new(0.5, 4.0, 1.5).kernel(&[0.0001], &[0.01]),
-              1.5000000468749992e-06),
              ("Polynomial", Polynomial::new(1.0, 1.0, 4.0).kernel(&[3.0], &[2.0]), 2400.0)]
         {
             assert!((value / expected - 1.).abs() < 1e-13, "{name}: {value:e}, expected {expected:e}");
@@ -3419,6 +3413,19 @@ mod tests
         check("KernelProd", KernelArith(Gaussian::default()) * KernelArith(Linear::default()));
         let hamming = Hamming::default();
         assert!(hamming.constant() > 0. && hamming.kernel(&[1.], &[1.]) == 0.);
+    }
+
+    #[test]
+    fn only_valid_polynomial_kernels_have_a_constant()
+    {
+        for (c, d, expected) in
+            [(3., 2., 9.), (-3., 1., 3.), (2., 16., 65536.), (3., 0.5, 0.), (3., 1.5, 0.), (0., 2., 0.)]
+        {
+            let kernel = Polynomial::new(0.7, c, d);
+            assert_eq!(kernel.constant(), expected, "c {c}, d {d}");
+            let total = (0.7 * 0.6 + f64::abs(c)).powf(d);
+            assert!((covariance(&kernel, &[2.], &[0.3]) / total - 1.).abs() < 1e-14, "c {c}, d {d}");
+        }
     }
 
     #[test]
