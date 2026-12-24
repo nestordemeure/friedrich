@@ -1,6 +1,6 @@
 use super::Inputs;
 use crate::parameters::kernel::Kernel;
-use nalgebra::{DMatrix, DMatrixViewMut, DVector, RowDVector};
+use nalgebra::{DMatrix, DVector, RowDVector};
 
 /// First step of the Cholesky decomposition of the training covariance, computed without its rounding errors.
 ///
@@ -49,7 +49,7 @@ impl<'a, K: Kernel> Reduction<'a, K>
     }
 
     /// Covariance between the reference and some inputs, without the constant.
-    fn reference_covariances(&self, inputs: Inputs) -> DVector<f64>
+    pub fn reference_covariances(&self, inputs: Inputs) -> DVector<f64>
     {
         let mut covariances = DVector::zeros(inputs.nrows());
         if self.constant > 0.
@@ -117,9 +117,14 @@ impl<'a, K: Kernel> Reduction<'a, K>
 
     /// Computes the covariance between the training samples and some inputs.
     /// If a step is done, its first row is the one of `l^-1 * cov(train,input)`.
-    pub fn covariance(&self, training_inputs: Inputs, inputs: Inputs) -> DMatrix<f64>
+    ///
+    /// `training_references` is the output of `reference_covariances` for the training samples.
+    pub fn covariance(&self,
+                      training_inputs: Inputs,
+                      training_references: &DVector<f64>,
+                      inputs: Inputs)
+                      -> DMatrix<f64>
     {
-        let training_references = self.reference_covariances(training_inputs);
         let mut result = DMatrix::zeros(training_inputs.nrows(), inputs.nrows());
         for (col, mut covariances) in result.column_iter_mut().enumerate()
         {
@@ -141,7 +146,7 @@ impl<'a, K: Kernel> Reduction<'a, K>
     {
         let start = self.nb_steps();
         let size = l.nrows() - start;
-        let mut rest: DMatrixViewMut<f64> = covariance.rows_mut(start, size).into();
+        let mut rest = covariance.rows_mut(start, size);
         l.view((start, start), (size, size)).solve_lower_triangular_mut(&mut rest)
     }
 }

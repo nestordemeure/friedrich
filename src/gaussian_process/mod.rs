@@ -112,6 +112,9 @@ pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
     /// Product of the inverse of the covariance matrix and of the outputs, stored to speed up the predictions.
     #[cfg_attr(feature = "friedrich_serde", serde(skip_serializing))]
     weights: DVector<f64>,
+    /// Covariance between the first training sample and the other ones, stored to speed up the predictions, see `Reduction`.
+    #[cfg_attr(feature = "friedrich_serde", serde(skip_serializing))]
+    reference_covariances: DVector<f64>,
     /// Was the prior fitted on the training data? Its uncertainty is then part of the predictions.
     is_prior_fitted: bool,
     /// Used to compute the uncertainty of the prior, stored to speed up the predictions. `None` if the prior is certain.
@@ -238,7 +241,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                               None,
                                               T::into_dmatrix(training_inputs),
                                               T::into_dvector(training_outputs))?;
-        gp.weights = gp.make_weights();
+        gp.update_weights();
         Ok(gp)
     }
 
@@ -274,6 +277,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                              training_outputs,
                              covmat_cholesky,
                              weights: DVector::zeros(0),
+                             reference_covariances: DVector::zeros(0),
                              is_prior_fitted: false,
                              fitted_prior: None })
     }
@@ -572,7 +576,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     fn covariance_with_training(&self, inputs: &DMatrix<f64>) -> DMatrix<f64>
     {
         let inputs = EMatrix::new(inputs.clone());
-        self.reduction().covariance(self.training_inputs.as_inputs(), inputs.as_inputs())
+        self.reduction()
+            .covariance(self.training_inputs.as_inputs(), &self.reference_covariances, inputs.as_inputs())
     }
 
     /// Computes `l^-1 * cov(train,input)` from the output of `covariance_with_training`.
@@ -846,8 +851,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             self.fit_prior_weights(fitted_prior)?;
         }
         self.fitted_prior = fitted_prior;
-        self.weights = self.make_weights();
+        self.update_weights();
         Ok(())
+    }
+
+    /// Updates the values that depend on the Cholesky decomposition and on the outputs.
+    fn update_weights(&mut self)
+    {
+        self.weights = self.make_weights();
+        self.reference_covariances = self.reduction().reference_covariances(self.training_inputs.as_inputs());
     }
 
     /// Computes `cov(train,train)^-1 * output`.

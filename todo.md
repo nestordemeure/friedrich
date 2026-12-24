@@ -2,7 +2,6 @@
 
 List of features and modifications considered for inclusion (from most likely to least likely):
 
-- For 0.9: compute the kernels without the part that a fitted prior absorbs, such as `exp(-u) - 1` instead of `exp(-u)` with a constant prior. With a large length scale, this part takes most of the digits of a `f64`, and the rounding errors limit the precision of the fit. This is the idea behind [intrinsic random functions](https://en.wikipedia.org/wiki/Kriging#IRFk). The kernels that do not implement it would work as they do now.
 - Replace the builder pattern with a macro (might rely on [duang](https://crates.io/crates/duang) or something similar)
 - Improve test coverage
 

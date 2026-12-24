@@ -291,7 +291,9 @@ pub fn add_rows_cholesky_cov_matrix<K: Kernel>(cholesky: &Cholesky<f64, Dyn>,
 
     let reduction = Reduction::new(kernel, all_inputs, noise_variance(0));
     let start = reduction.nb_steps();
-    let mut x = reduction.covariance(all_inputs.take(nb_old), new_inputs);
+    let old_inputs = all_inputs.take(nb_old);
+    let references = reduction.reference_covariances(old_inputs);
+    let mut x = reduction.covariance(old_inputs, &references, new_inputs);
     if !reduction.solve(l_old, &mut x)
     {
         return None;
