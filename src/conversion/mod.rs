@@ -19,7 +19,44 @@ use ndarray::{Array1, ArrayBase, Data, Ix1, Ix2};
 /// [`ArrayBase<f64, Ix1>`](https://docs.rs/ndarray/latest/ndarray/struct.ArrayBase.html) | [`f64`] | A single sample stored in a [ndarray](https://crates.io/crates/ndarray) array (using the `friedrich_ndarray` feature).
 /// [`ArrayBase<f64, Ix2>`](https://docs.rs/ndarray/latest/ndarray/struct.ArrayBase.html) | [`Array1<f64>`](https://docs.rs/ndarray/latest/ndarray/type.Array1.html) | Each row is a sample (using the `friedrich_ndarray` feature).
 ///
-/// Implement this trait to use your own input type.
+/// If your inputs have a single dimension, put each value in its own vector: `vec![vec![0.8], vec![1.2]]`.
+///
+/// Implement this trait to use your own input type:
+///
+/// ```rust
+/// use friedrich::gaussian_process::GaussianProcess;
+/// use friedrich::Input;
+/// use nalgebra::{DMatrix, DVector};
+///
+/// /// Positions on a map.
+/// struct Positions(Vec<[f64; 2]>);
+///
+/// impl Input for Positions
+/// {
+///     type InVector = Vec<f64>;
+///     type OutVector = Vec<f64>;
+///
+///     fn to_dmatrix(m: &Self) -> DMatrix<f64>
+///     {
+///         // One row per sample.
+///         DMatrix::from_fn(m.0.len(), 2, |row, column| m.0[row][column])
+///     }
+///
+///     fn to_dvector(v: &Vec<f64>) -> DVector<f64>
+///     {
+///         DVector::from_column_slice(v)
+///     }
+///
+///     fn from_dvector(v: &DVector<f64>) -> Vec<f64>
+///     {
+///         v.as_slice().to_vec()
+///     }
+/// }
+///
+/// let positions = Positions(vec![[0., 1.], [2., 0.5], [3., 3.]]);
+/// let gp = GaussianProcess::default(positions, vec![12., 14., 9.]);
+/// println!("predictions: {:?}", gp.predict(&Positions(vec![[1., 1.], [2., 2.]])));
+/// ```
 pub trait Input: Sized
 {
     /// Type of the vectors that store the training outputs.
@@ -27,7 +64,7 @@ pub trait Input: Sized
     /// Type of the vectors returned by the methods.
     type OutVector;
 
-    /// Converts an input matrix to a DMatrix.
+    /// Converts the inputs to a DMatrix with one row per sample.
     fn to_dmatrix(m: &Self) -> DMatrix<f64>;
 
     /// Optional: converts an owned input matrix to a DMatrix.

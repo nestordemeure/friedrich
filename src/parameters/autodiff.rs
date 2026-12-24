@@ -51,6 +51,7 @@
 //!
 //! The cost of a gradient grows with the number of parameters.
 //! Prefer a [`Kernel`] with a manual gradient if you have more than a few parameters.
+//! It is also the only way to separate the constant of a kernel or to compute it in batches, see [the documentation of the kernels](crate::kernel#your-own-kernels).
 
 use super::kernel::Kernel;
 use nalgebra::{Const, DMatrix, DVector, U1};
@@ -67,8 +68,7 @@ pub trait AutoDiffKernel<const N: usize>: Default
     ///
     /// Use the `parameters` argument and not the parameters stored in `self`, which are not differentiated.
     ///
-    /// NOTE: By default, the fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
-    /// it is the duty of the function implementer to deal with them properly (such as using an absolute value).
+    /// By default, the fit does not change the sign of the parameters, but a user can set a negative value: use its absolute value.
     ///
     /// The gradient is not finite where a function has no derivative, such as the square root of zero.
     /// It is also not finite for `x.powd(p)`, a power with a parameter as its exponent, if `x` is not strictly positive.

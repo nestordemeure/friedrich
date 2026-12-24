@@ -63,7 +63,7 @@ impl GaussianProcessBuilder<Gaussian, ConstantPrior>
     /// The defaults are:
     /// - constant prior (0 unless fitted)
     /// - a gaussian kernel
-    /// - a noise of 10% of the standard deviation of the outputs, once the prior is removed unless it explains them exactly (or of the kernel if they are identical), or zero if the noise of each sample is given
+    /// - a noise of 10% of the standard deviation of the outputs, measured once the prior is removed, or zero if the noise of each sample is given
     /// - no parameter is fitted
     /// - a fit runs for a maximum of 100 iterations or one hour, and stops if the next iteration should improve the log-likelihood by less than 0.01
     pub fn new<T: Input>(training_inputs: T, training_outputs: T::InVector) -> Self
@@ -116,11 +116,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
                                  training_outputs: self.training_outputs }
     }
 
-    /// Sets the noise of the gaussian process.
-    /// It corresponds to the standard deviation of the noise in the outputs of the training set.
+    /// Sets the noise of the gaussian process: the standard deviation of the errors in the training outputs, in the same unit as the outputs.
     ///
-    /// A noise of zero is not modified by the fit, use it if the outputs are exact.
-    /// The rounding errors can then be larger than the predicted uncertainty, use a small noise to avoid it.
+    /// [`GaussianProcessBuilder::fit_kernel`] uses it as a starting point and modifies it.
+    /// If you know the noise and want to keep it, use [`GaussianProcessBuilder::set_sample_noises`].
+    ///
+    /// A noise of zero means that the outputs are exact, the fit does not modify it.
+    /// The rounding errors can then be larger than the predicted uncertainty, thus prefer a small noise even for exact outputs.
     pub fn set_noise(self, noise: f64) -> Self
     {
         assert!(noise >= 0.,
@@ -213,15 +215,20 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     /// Trains the gaussian process.
     /// Fits the parameters if requested.
     ///
-    /// Panics if the Cholesky decomposition fails, see [`GaussianProcessBuilder::try_train`].
+    /// Panics if the model cannot be trained, see [`CholeskyError`] and [`GaussianProcessBuilder::try_train`].
     pub fn train(self) -> GaussianProcess<KernelType, PriorType>
     {
         self.try_train().unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Same as [`GaussianProcessBuilder::train`] but returns an error if the Cholesky decomposition fails.
+    /// Same as [`GaussianProcessBuilder::train`] but returns an error if the model cannot be trained.
+    ///
+    /// Panics if there are no samples, or if the number of outputs is different from the number of inputs.
     pub fn try_train(mut self) -> Result<GaussianProcess<KernelType, PriorType>, CholeskyError>
     {
+        assert_eq!(self.training_inputs.nrows(),
+                   self.training_outputs.nrows(),
+                   "There should be one output per input.");
         // prepare kernel and noise values using heuristics
         // TODO how to detect if values have been entered by the user meaning that he does not want an heuristic ?
         if self.should_fit_prior

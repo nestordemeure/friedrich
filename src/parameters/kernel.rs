@@ -1,13 +1,13 @@
 //! # Kernels
 //!
-//! A kernel is a function that maps from two row vectors to a scalar which is used to express the similarity between the vectors.
+//! A kernel is a function that measures the similarity of two inputs: the model expects similar outputs for similar inputs.
 //!
 //! ```rust
 //! # use friedrich::gaussian_process::GaussianProcess;
 //! use friedrich::kernel::{Gaussian, KernelArith, Periodic};
 //!
-//! // A pattern that repeats itself but changes slowly.
-//! let kernel = KernelArith(Gaussian::default()) * KernelArith(Periodic::default());
+//! // A pattern that repeats itself about every 2 units but changes slowly.
+//! let kernel = KernelArith(Gaussian::default()) * KernelArith(Periodic::new(1., 2., 1.));
 //!
 //! # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
 //! # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
@@ -31,6 +31,11 @@
 //! [`Constant`] | An amplitude or an offset, in combination with other kernels.
 //! [`HyperTan`] | Reproducing a support vector machine.
 //!
+//! Most kernels have two parameters:
+//!
+//! - the length scale `ls` is the distance over which the outputs change, in the unit of the inputs,
+//! - the amplitude `ampl` is the variance of the function, in the unit of the outputs *squared*: use `9.` for variations of about `3.` around the prior. The noise is a standard deviation, it is not squared.
+//!
 //! Use [`KernelArith`] to add and multiply kernels, and [`OnColumns`] to apply a kernel to some of the inputs.
 //!
 //! To learn more about the properties of the provided kernels, we recommend the [Usual covariance functions](https://en.wikipedia.org/wiki/Gaussian_process#Usual_covariance_functions) section of Wikipedia and the [kernel functions for machine learning applications](http://crsouza.com/2010/03/17/kernel-functions-for-machine-learning-applications/#kernel_functions) article.
@@ -44,11 +49,18 @@
 //! use friedrich::kernel::{distance_squared, Kernel};
 //!
 //! /// k(x,y) = A exp(-||x-y|| / l)
-//! #[derive(Default)]
 //! struct Laplacian
 //! {
 //!     ls: f64,
 //!     ampl: f64
+//! }
+//!
+//! impl Default for Laplacian
+//! {
+//!     fn default() -> Self
+//!     {
+//!         Laplacian { ls: 1., ampl: 1. }
+//!     }
 //! }
 //!
 //! impl Kernel for Laplacian
@@ -85,20 +97,73 @@
 //!
 //! let inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
 //! let outputs = vec![3.0, 4.0, -2.0, -2.0];
-//! let gp = GaussianProcess::builder(inputs, outputs).set_kernel(Laplacian { ls: 1., ampl: 1. })
+//! let gp = GaussianProcess::builder(inputs, outputs).set_kernel(Laplacian::default())
 //!                                                   .fit_kernel()
 //!                                                   .train();
 //! println!("prediction: {}", gp.predict(&vec![1.0]));
 //! ```
 //!
-//! This is enough to get correct results. The other functions of the trait are optional:
+//! With the `friedrich_autodiff` feature, the `autodiff` module lets you define a kernel without writing its gradient.
+//!
+//! This is enough if you know good starting values for the parameters, otherwise [help the fit](#help-the-fit).
+//! The other functions of the trait are optional:
 //!
 //! Function | Implement it to
 //! ---|---
-//! [`rescale`](Kernel::rescale), [`heuristic_fit`](Kernel::heuristic_fit) | Give a better start to the fit.
+//! [`rescale`](Kernel::rescale), [`heuristic_fit`](Kernel::heuristic_fit) | Start the fit from values that are adapted to the data, recommended.
 //! [`can_change_sign`](Kernel::can_change_sign) | Fit a parameter that can be negative, such as a position.
 //! [`constant`](Kernel::constant), [`constant_gradient`](Kernel::constant_gradient) | Improve the precision with large length scales.
 //! [`kernel_batch`](Kernel::kernel_batch), [`gradient_batch`](Kernel::gradient_batch) | Speed up the computation.
+//!
+//! ### Help the fit
+//!
+//! The fit finds the best parameters near its starting point.
+//! If the starting length scale is very different from the distances between the inputs, it can conclude that the outputs are only noise.
+//!
+//! `heuristic_fit` chooses the starting point from the data, and `rescale` lets the fit find the best amplitude directly:
+//!
+//! ```rust
+//! # use friedrich::gaussian_process::GaussianProcess;
+//! # use friedrich::kernel::{distance_squared, Kernel};
+//! # use nalgebra::{DMatrix, DVector};
+//! # #[derive(Default)]
+//! # struct Laplacian { ls: f64, ampl: f64 }
+//! impl Kernel for Laplacian
+//! {
+//! #   fn nb_parameters(&self) -> usize { 2 }
+//! #   fn get_parameters(&self) -> Vec<f64> { vec![self.ls, self.ampl] }
+//! #   fn set_parameters(&mut self, parameters: &[f64]) { self.ls = parameters[0]; self.ampl = parameters[1]; }
+//! #   fn kernel(&self, x: &[f64], y: &[f64]) -> f64 { self.ampl * (-distance_squared(x, y).sqrt() / self.ls).exp() }
+//! #   fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
+//! #   {
+//! #       let distance = distance_squared(x, y).sqrt();
+//! #       let similarity = (-distance / self.ls).exp();
+//! #       gradient[0] = self.ampl * similarity * distance / (self.ls * self.ls);
+//! #       gradient[1] = similarity;
+//! #   }
+//!     fn rescale(&mut self, scale: f64) -> bool
+//!     {
+//!         // The covariance is proportional to the amplitude.
+//!         self.ampl *= scale;
+//!         true
+//!     }
+//!
+//!     fn heuristic_fit(&mut self, inputs: &DMatrix<f64>, outputs: &DVector<f64>)
+//!     {
+//!         // Uses half of the largest standard deviation of a column, and the variance of the outputs.
+//!         let deviation = inputs.column_iter().map(|column| column.variance().sqrt()).fold(0., f64::max);
+//!         if deviation > 0. && outputs.variance() > 0.
+//!         {
+//!             self.ls = deviation / 2.;
+//!             self.ampl = outputs.variance();
+//!         }
+//!     }
+//! }
+//! # let inputs: Vec<_> = (0..40).map(|i| vec![1000. * i as f64]).collect();
+//! # let outputs: Vec<_> = inputs.iter().map(|x| 1e4 * (x[0] / 5000.).sin()).collect();
+//! # let gp = GaussianProcess::builder(inputs, outputs).set_kernel(Laplacian { ls: 1., ampl: 1. }).fit_kernel().train();
+//! # assert!((gp.predict(&vec![5500.]) - 1e4 * (1.1f64).sin()).abs() < 500., "{} {}", gp.predict(&vec![5500.]), gp.noise());
+//! ```
 //!
 //! ### Improve the precision
 //!
@@ -158,17 +223,22 @@
 //! ```
 //!
 //! The rest must be computed without the constant: `A * (-d).exp() - A` has already lost the digits, and brings nothing.
-//! If your kernel has no such constant, do not implement these functions.
+//! If your kernel has no such constant, do not implement these functions. In particular:
+//!
+//! - The constant must be close to the variance of the kernel, `kernel(x,x)` is then almost zero. Otherwise it is not removed, and the precision is the usual one.
+//! - It has no effect if the noise is zero.
+//! - A kernel that uses another kernel must also use its constant: the covariance is always the sum of `constant` and `kernel`.
 //!
 //! ### Speed up the computation
 //!
-//! The model always computes the kernel between one input and many others.
+//! The model mostly computes the kernel between one input and many others.
 //! By default, `kernel_batch` calls `kernel` for each of them.
 //! Your own version can share a computation between the inputs, or use simple loops on the columns that the compiler can apply to several values at the same time.
 //!
 //! [`Inputs`] gives access to the values by [row](Inputs::row), one per input, or by [column](Inputs::column):
 //!
 //! ```rust
+//! use nalgebra::DMatrix;
 //! # use friedrich::kernel::{distance_squared, Inputs, Kernel};
 //! # #[derive(Default)]
 //! # struct Laplacian { ls: f64, ampl: f64 }
@@ -197,24 +267,28 @@
 //!         }
 //!     }
 //! }
-//! # let gp = friedrich::gaussian_process::GaussianProcess::builder(vec![vec![0., 1.], vec![2., 0.]], vec![1., 2.])
-//! #     .set_kernel(Laplacian { ls: 2., ampl: 3. }).set_noise(0.1).train();
-//! # let (kernel, x) = (gp.kernel(), [0.5, 0.2]);
-//! # let expected = nalgebra::Matrix2::from_fn(|i, j| {
-//! #     let rows = [[0., 1.], [2., 0.]];
-//! #     kernel.kernel(&rows[i], &rows[j]) + if i == j { 0.01 } else { 0. }
-//! # });
-//! # let k = nalgebra::RowVector2::new(kernel.kernel(&x, &[0., 1.]), kernel.kernel(&x, &[2., 0.]));
-//! # let mean = (k * expected.try_inverse().unwrap() * nalgebra::Vector2::new(1., 2.))[0];
-//! # assert!((gp.predict(&x.to_vec()) - mean).abs() < 1e-12);
+//!
+//! // Both functions must give the same results.
+//! let kernel = Laplacian { ls: 2., ampl: 3. };
+//! let matrix = DMatrix::from_row_slice(2, 2, &[0., 1., 2., 0.]);
+//! let transpose = matrix.transpose();
+//! let inputs = Inputs::new(&matrix, &transpose);
+//! let x = [0.5, 0.2];
+//! let mut covariances = vec![0.; 2];
+//! kernel.kernel_batch(&x, &inputs, &mut covariances);
+//! for (row, covariance) in covariances.iter().enumerate()
+//! {
+//!     assert!((covariance - kernel.kernel(&x, inputs.row(row))).abs() < 1e-12);
+//! }
 //! ```
 //!
 //! `gradient_batch` works in the same way, its output contains the derivatives of the first parameter for all the inputs, then the ones of the second parameter.
 //!
-//! Both functions must give the same results as `kernel` and `gradient`, which are still used for single values.
-//! They only matter if the kernel takes a large part of the time: on large datasets, most of a fit is spent on the covariance matrix itself.
+//! They must give the same results as `kernel` and `gradient`, which are still used for single values.
 //!
-//! With the `friedrich_autodiff` feature, the `autodiff` module lets you define a kernel without writing its gradient.
+//! They matter most for the predictions. On large datasets, most of the time of a fit is spent on matrix operations that do not depend on the kernel.
+//!
+//! ## To learn more
 //!
 //! To learn more about the implementation of kernels adapted to a particular problem, we recommend chapters two (*Expressing Structure with Kernels*) and three (*Automatic Model Construction*) of the very good [Automatic Model Construction with Gaussian Processes](http://www.cs.toronto.edu/~duvenaud/thesis.pdf).
 //!
@@ -228,7 +302,7 @@ use std::ops::{Add, Mul};
 //---------------------------------------------------------------------------------------
 // TRAIT
 
-/// The Kernel trait.
+/// A measure of the similarity of two inputs.
 ///
 /// User-defined kernels should implement this trait, see the [example](crate::kernel#your-own-kernels).
 ///
@@ -242,14 +316,14 @@ pub trait Kernel: Default
 
     /// Computes the covariance between two inputs, without the [`Kernel::constant`].
     ///
-    /// NOTE: By default, the fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
-    /// it is the duty of the function implementer to deal with them properly (such as using an absolute value).
+    /// By default, the fit does not change the sign of the parameters, but a user can set a negative value: use its absolute value.
     fn kernel(&self, x: &[f64], y: &[f64]) -> f64;
 
     /// Computes the derivative of [`Kernel::kernel`] for each parameter, in the same order as `get_parameters`.
     ///
-    /// NOTE: By default, the fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
-    /// it is the duty of the function implementer to deal with them properly (such as using the absolute value of the parameter and multiplying its gradient by its original sign).
+    /// The slice has one value per parameter. It can contain old values: write all of them, including the zeros.
+    ///
+    /// If [`Kernel::kernel`] uses the absolute value of a parameter, multiply its derivative by the sign of the parameter.
     fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64]);
 
     /// Returns a vector containing all the parameters of the kernel.
@@ -293,6 +367,8 @@ pub trait Kernel: Default
     }
 
     /// Optional, computes the derivative of [`Kernel::constant`] for each parameter.
+    ///
+    /// The slice can contain old values: write all of them.
     fn constant_gradient(&self, gradient: &mut [f64])
     {
         gradient.fill(0.);
@@ -301,7 +377,7 @@ pub trait Kernel: Default
     /// Optional, computes [`Kernel::kernel`] between an input and several others.
     ///
     /// Implement it if it can be faster than one call per input, see the [example](crate::kernel#speed-up-the-computation).
-    /// The results must be the same.
+    /// The results must be the same. The slice can contain old values: write all of them.
     fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
     {
         for (row, covariance) in covariances.iter_mut().enumerate()
@@ -314,7 +390,7 @@ pub trait Kernel: Default
     /// `gradients` contains the derivatives of the first parameter for all the inputs, then the ones of the second parameter.
     ///
     /// Implement it if it can be faster than one call per input, see the [example](crate::kernel#speed-up-the-computation).
-    /// The results must be the same.
+    /// The results must be the same. The slice can contain old values: write all of them.
     fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
     {
         let nb_inputs = inputs.nrows();
@@ -419,7 +495,7 @@ fn exp_and_exp_m1(x: f64) -> (f64, f64)
     // Adding it to a number rounds the number, its last bits are then an integer.
     const ROUND: f64 = 6755399441055744.;
 
-    debug_assert!(!(x > 0.), "The formula is only valid for negative values.");
+    debug_assert!(x <= 0. || x.is_nan(), "The formula is only valid for negative values.");
     // The exponential is negligible below this limit, NaN are kept.
     let is_negligible = x < -700.;
     let x = if is_negligible { -700. } else { x };
@@ -866,6 +942,16 @@ impl<T: Kernel, U: Kernel> Default for KernelProd<T, U>
 ///
 /// // Wrap the result to combine it again.
 /// let kernel = KernelArith(trend_and_pattern) * KernelArith(Gaussian::default());
+/// ```
+///
+/// Use [`Kernel::get_parameters`] to read the parameters of the result:
+///
+/// ```rust
+/// use friedrich::kernel::{Gaussian, Kernel, KernelArith, Periodic};
+///
+/// let kernel = KernelArith(Gaussian::new(10., 1.)) * KernelArith(Periodic::new(1., 2., 1.));
+/// // The parameters of the first kernel (length scale, amplitude), then the ones of the second (length scale, period, amplitude).
+/// assert_eq!(kernel.get_parameters(), vec![10., 1., 1., 2., 1.]);
 /// ```
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
@@ -1403,6 +1489,7 @@ implement_isotropic_kernel!(SquaredExp);
 /// k(x,y) = A exp(-||x-y|| / 2l²)
 ///
 /// Where A is the amplitude and l is the length scale.
+/// The distance is divided by `2l²`: this length scale is the square root of a distance.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Exponential
@@ -1919,8 +2006,26 @@ impl Kernel for Constant
 /// Use it for functions that repeat themselves.
 /// Multiply it by a [`Gaussian`] if the pattern changes slowly.
 ///
-/// The fit only improves the period locally, start from a value that is within a few percents of the expected one.
-/// If you do not know the period, try several starting values and keep the model with the best [likelihood](crate::gaussian_process::GaussianProcess::likelihood).
+/// The fit only improves the period locally, start from a value that is within a few percent of the expected one.
+/// If you do not know the period, try several starting values and keep the model with the best [likelihood](crate::gaussian_process::GaussianProcess::likelihood):
+///
+/// ```rust
+/// # use friedrich::gaussian_process::GaussianProcess;
+/// # use friedrich::kernel::Periodic;
+/// # let inputs: Vec<_> = (0..40).map(|i| vec![0.7 * i as f64]).collect();
+/// # let outputs: Vec<_> = inputs.iter().map(|x| (x[0] * std::f64::consts::TAU / 7.3).sin()).collect();
+/// let train = |period: f64| {
+///     GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(Periodic::new(1., period, 1.))
+///                                                              .fit_kernel()
+///                                                              .train()
+/// };
+/// let gp = [5., 6., 7., 8., 9.].map(train)
+///                                .into_iter()
+///                                .max_by(|a, b| a.likelihood().total_cmp(&b.likelihood()))
+///                                .unwrap();
+/// println!("period: {}", gp.kernel().period);
+/// # assert!((gp.kernel().period - 7.3).abs() < 0.05, "{}", gp.kernel().period);
+/// ```
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct Periodic

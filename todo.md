@@ -9,7 +9,6 @@ List of features and modifications considered for inclusion (from most likely to
 - Replace our Cholesky decomposition by blocks (`decompose`, in `src/algebra/mod.rs`) with the one of nalgebra, once it is as fast on large matrices.
 - Reduce memory usage (the fit, in particular, stores several `n²` elements matrices)
 - Store the original output vector (this might simplify some formula)
-- Simplify the kernel trait
 
 - Add [benchmarks](http://www.resibots.eu/limbo/release-2.0/reg_benchmarks.html) to confirm correctness and validate performance
 - Add simple [kernel regression](https://en.wikipedia.org/wiki/Kernel_regression#Nadaraya%E2%80%93Watson_kernel_regression) (not as clever but much faster and can be turned into a solid method with proper output uncertainty).

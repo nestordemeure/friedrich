@@ -2184,3 +2184,10 @@ fn variance_of_an_exact_sample_is_not_negative()
     let variance: f64 = gp.predict_variance(&vec![0.]);
     assert!(variance.is_sign_positive() && variance < 1e-10, "{variance}");
 }
+
+#[test]
+#[should_panic(expected = "one output per input")]
+fn missing_outputs_are_reported()
+{
+    GaussianProcess::builder(vec![vec![0.], vec![1.]], vec![1.]).train();
+}

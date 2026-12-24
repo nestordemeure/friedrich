@@ -22,9 +22,15 @@
 //! The process is trained on the residual of the prior, a good prior can thus significantly improve the precision of the model.
 //! It can be a constant but also a polynomial or any model of the data.
 //!
+//! Prior | Use it for
+//! ---|---
+//! [`ConstantPrior`] | Most cases, this is the default. Fit it to use the mean level of the data.
+//! [`LinearPrior`] | Data with a trend that continues outside of the training inputs.
+//! [`ZeroPrior`] | Outputs that are already centered on zero.
+//!
 //! The predictions include the uncertainty of a fitted prior, a prior that you set yourself is considered to be certain.
 //!
-//! # User-defined priors
+//! ## Your own priors
 //!
 //! Implement the [`Prior`] trait to define your own prior.
 //! If it is a weighted sum of functions, list the functions and the model will find the best weights.
@@ -79,7 +85,7 @@ use nalgebra::{storage::Storage, DMatrix, DVector, Dyn, U1};
 //---------------------------------------------------------------------------------------
 // TRAIT
 
-/// The Prior trait.
+/// The value that a model predicts far from its training data.
 ///
 /// User-defined priors should implement this trait, see the [module](crate::prior) for an example.
 pub trait Prior

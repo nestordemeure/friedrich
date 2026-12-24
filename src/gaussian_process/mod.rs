@@ -39,6 +39,16 @@
 //! ```
 //!
 //! Use the [`GaussianProcess::builder`] method to choose the kernel, the prior and the noise.
+//!
+//! *Training* a model prepares the predictions for the given parameters. *Fitting* it also searches for the parameters that are the most adapted to the data.
+//! [`GaussianProcess::default`] fits all the parameters, the builder only fits the ones that you ask for.
+//!
+//! ## If the predictions are bad
+//!
+//! - The prediction is almost the same everywhere and the noise is large: the model did not find the signal. Try other starting values, or another kernel.
+//! - The inputs have different units: use a kernel with one length scale per input, such as [`GaussianArd`](crate::kernel::GaussianArd).
+//! - The model must predict outside of the range of the training data: use a prior that follows the trend, such as [`LinearPrior`](crate::prior::LinearPrior).
+//! - You hesitate between several kernels: compare their [likelihood](GaussianProcess::likelihood).
 
 use accurate::dot::{traits::DotAccumulator, Dot2};
 use crate::algebra::{add_rows_cholesky_cov_matrix, subtract_product, compensated_dot, make_cholesky_cov_matrix,
@@ -85,6 +95,8 @@ let json = serde_json::to_string(&gp).unwrap();
 let loaded: GaussianProcess<Gaussian, ConstantPrior> = serde_json::from_str(&json).unwrap();
 assert_eq!(loaded.predict(&vec![1.0]), gp.predict(&vec![1.0]));
 ```
+
+Your own kernels and priors must implement `Serialize` and `Deserialize`, a derive is enough.
 "#
 )]
 #[derive(Clone)]
@@ -216,7 +228,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Raw method to create a new gaussian process with the given parameters / data.
     /// We recommend that you use either [`GaussianProcess::default`] or [`GaussianProcess::builder`] to simplify the definition process.
     ///
-    /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_new`].
+    /// Panics if the model cannot be trained, see [`CholeskyError`] and [`GaussianProcess::try_new`].
     pub fn new<T: Input>(prior: PriorType,
                          kernel: KernelType,
                          noise: f64,
@@ -228,7 +240,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             .unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Same as [`GaussianProcess::new`] but returns an error if the Cholesky decomposition fails.
+    /// Same as [`GaussianProcess::new`] but returns an error if the model cannot be trained.
+    ///
+    /// Panics if the arguments are not valid, such as a negative noise or a number of outputs that is different from the number of inputs.
     pub fn try_new<T: Input>(prior: PriorType,
                              kernel: KernelType,
                              noise: f64,
@@ -257,7 +271,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                           -> Result<Self, CholeskyError>
     {
         assert_ne!(training_inputs.nrows(), 0, "The training requires at least one sample.");
-        assert_eq!(training_inputs.nrows(), training_outputs.nrows());
+        assert_eq!(training_inputs.nrows(),
+                   training_outputs.nrows(),
+                   "There should be one output per input.");
         let training_outputs = training_outputs - prior.prior(&training_inputs);
         check_outputs(&training_outputs)?;
         assert!(noise >= 0.,
@@ -327,13 +343,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     ///
     /// The prior is then considered to be certain. Use [`GaussianProcess::set_kernel`] to keep a fitted prior and its uncertainty.
     ///
-    /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_set_parameters`].
+    /// Panics if the model cannot be trained, see [`CholeskyError`] and [`GaussianProcess::try_set_parameters`].
     pub fn set_parameters(&mut self, prior: PriorType, kernel: KernelType, noise: f64)
     {
         self.try_set_parameters(prior, kernel, noise).unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Same as [`GaussianProcess::set_parameters`] but returns an error if the Cholesky decomposition fails.
+    /// Same as [`GaussianProcess::set_parameters`] but returns an error if the model cannot be trained.
     ///
     /// After an error, the model is unchanged.
     pub fn try_set_parameters(&mut self,
@@ -378,13 +394,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     ///
     /// If the prior was fitted, its weights are updated.
     ///
-    /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_set_kernel`].
+    /// Panics if the model cannot be trained, see [`CholeskyError`] and [`GaussianProcess::try_set_kernel`].
     pub fn set_kernel(&mut self, kernel: KernelType, noise: f64)
     {
         self.try_set_kernel(kernel, noise).unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Same as [`GaussianProcess::set_kernel`] but returns an error if the Cholesky decomposition fails.
+    /// Same as [`GaussianProcess::set_kernel`] but returns an error if the model cannot be trained.
     ///
     /// After an error, the model is unchanged.
     pub fn try_set_kernel(&mut self, kernel: KernelType, noise: f64) -> Result<(), CholeskyError>
@@ -427,13 +443,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// gp.add_samples(&vec![vec![0.], vec![5.]], &vec![2.0, -2.0]);
     /// ```
     ///
-    /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_add_samples`].
+    /// Panics if the model cannot be trained, see [`CholeskyError`] and [`GaussianProcess::try_add_samples`].
     pub fn add_samples<T: Input>(&mut self, inputs: &T, outputs: &T::InVector)
     {
         self.try_add_samples(inputs, outputs).unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Same as [`GaussianProcess::add_samples`] but returns an error if the Cholesky decomposition fails.
+    /// Same as [`GaussianProcess::add_samples`] but returns an error if the model cannot be trained.
+    ///
+    /// Panics if the arguments are not valid, such as a negative noise or a number of outputs that is different from the number of inputs.
     ///
     /// After an error, the model is unchanged.
     pub fn try_add_samples<T: Input>(&mut self,
@@ -457,13 +475,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// gp.add_noisy_samples(&vec![vec![0.], vec![5.]], &vec![2.0, -2.0], &[0.1, 0.5]);
     /// ```
     ///
-    /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_add_noisy_samples`].
+    /// Panics if the model cannot be trained, see [`CholeskyError`] and [`GaussianProcess::try_add_noisy_samples`].
     pub fn add_noisy_samples<T: Input>(&mut self, inputs: &T, outputs: &T::InVector, sample_noises: &[f64])
     {
         self.try_add_noisy_samples(inputs, outputs, sample_noises).unwrap_or_else(|error| panic!("{error}"))
     }
 
-    /// Same as [`GaussianProcess::add_noisy_samples`] but returns an error if the Cholesky decomposition fails.
+    /// Same as [`GaussianProcess::add_noisy_samples`] but returns an error if the model cannot be trained.
+    ///
+    /// Panics if the arguments are not valid, such as a negative noise or a number of outputs that is different from the number of inputs.
     ///
     /// After an error, the model is unchanged.
     pub fn try_add_noisy_samples<T: Input>(&mut self,
@@ -484,7 +504,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                       new_noises: Option<DVector<f64>>)
                                       -> Result<(), CholeskyError>
     {
-        assert_eq!(inputs.nrows(), outputs.nrows());
+        assert_eq!(inputs.nrows(), outputs.nrows(), "There should be one output per input.");
         if inputs.nrows() == 0
         {
             return Ok(());
@@ -531,6 +551,22 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// This quantity can be used for model selection.
     /// Given two models trained on the same data, the one with the highest score is the most likely to have produced the data.
     /// It considers that the prior is certain, thus it favours the fitted priors that have many weights.
+    ///
+    /// ```rust
+    /// # use friedrich::gaussian_process::GaussianProcess;
+    /// use friedrich::kernel::{Gaussian, Matern2};
+    ///
+    /// # let inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
+    /// # let outputs = vec![3.0, 4.0, -2.0, -2.0];
+    /// let smooth = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(Gaussian::default())
+    ///                                                                       .fit_kernel()
+    ///                                                                       .train();
+    /// let rough = GaussianProcess::builder(inputs, outputs).set_kernel(Matern2::default()).fit_kernel().train();
+    /// if rough.likelihood() > smooth.likelihood()
+    /// {
+    ///     println!("The Matérn kernel is a better model of the data.");
+    /// }
+    /// ```
     pub fn likelihood(&self) -> f64
     {
         // formula : -1/2 (transpose(output)*cov(train,train)^-1*output + log|cov(train,train)| + size(train)*log(2*pi))
@@ -629,6 +665,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     }
 
     /// Makes a prediction (the mean of the gaussian process) for each row of the input.
+    ///
+    /// Panics if the inputs do not have as many columns as the training inputs.
     pub fn predict<T: Input>(&self, inputs: &T) -> T::OutVector
     {
         // formula : prior + cov(input,train)*cov(train,train)^-1 * output
@@ -641,10 +679,29 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     }
 
     /// Predicts the variance of the gaussian process for each row of the input.
-    /// Its square root can be used as a proxy for the uncertainty of the prediction.
+    ///
+    /// Its square root is a standard deviation, in the same unit as the outputs: the function is within two standard deviations of the prediction with a probability of about 95%, if the model is adapted to the data.
     ///
     /// It includes the uncertainty of the prior, if the prior was fitted.
-    /// It does not include the noise, add `noise²` to get the variance of a new measurement.
+    /// It does not include the noise, add it to get the uncertainty of a new measurement:
+    ///
+    /// ```rust
+    /// # use friedrich::gaussian_process::GaussianProcess;
+    /// # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
+    /// # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
+    /// # let gp = GaussianProcess::default(training_inputs, training_outputs);
+    /// let (mean, variance) = gp.predict_mean_variance(&vec![2.5]);
+    ///
+    /// // The function is in this interval with a probability of about 95%.
+    /// let deviation = variance.sqrt();
+    /// println!("function: between {} and {}", mean - 2. * deviation, mean + 2. * deviation);
+    ///
+    /// // A new measurement also has the noise of the outputs.
+    /// let deviation = (variance + gp.noise().powi(2)).sqrt();
+    /// println!("measurement: between {} and {}", mean - 2. * deviation, mean + 2. * deviation);
+    /// ```
+    ///
+    /// Panics if the inputs do not have as many columns as the training inputs.
     pub fn predict_variance<T: Input>(&self, inputs: &T) -> T::OutVector
     {
         // formula, diagonal of : cov(input,input) - cov(input,train)*cov(train,train)^-1*cov(train,input)
@@ -707,6 +764,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// let (mean, var) = gp.predict_mean_variance(&input);
     /// println!("prediction: {} ± {}", mean, var.sqrt());
     /// ```
+    ///
+    /// Panics if the inputs do not have as many columns as the training inputs.
     pub fn predict_mean_variance<T: Input>(&self, inputs: &T) -> (T::OutVector, T::OutVector)
     {
         let inputs = self.convert_inputs(inputs);
@@ -722,6 +781,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Predicts the covariance matrix of the gaussian process for the rows of the input.
     ///
     /// Its diagonal is the output of [`GaussianProcess::predict_variance`], up to rounding errors.
+    /// It does not include the noise either.
+    ///
+    /// Panics if the inputs do not have as many columns as the training inputs.
     pub fn predict_covariance<T: Input>(&self, inputs: &T) -> DMatrix<f64>
     {
         // formula : cov(input,input) - cov(input,train)*cov(train,train)^-1*cov(train,input)
@@ -760,6 +822,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// let mut rng = rand::rng();
     /// println!("samples a vector : {:?}", sampler.sample(&mut rng));
     /// ```
+    ///
+    /// The samples do not include the noise, see [`GaussianProcess::predict_variance`].
+    ///
+    /// Panics if the inputs do not have as many columns as the training inputs.
     pub fn sample_at<T: Input>(&self, inputs: &T) -> MultivariateNormal<T>
     {
         let inputs = self.convert_inputs(inputs);
@@ -796,9 +862,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// It also stops if it cannot find better parameters.
     ///
     /// The fit does not modify a noise of zero, and does not change the sign of a parameter (a zero can only increase) unless [`Kernel::can_change_sign`] allows it.
-    /// Any other noise stays above a millionth of the standard deviation of the kernel, to limit the rounding errors.
-    /// Inputs that are far from zero, such as timestamps, can thus give a large noise to kernels that are not stationary, such as [`Linear`](crate::kernel::Linear): center them.
-    /// It finds a local optimum, which depends on the initial parameters.
+    /// Any other noise stays above a tiny minimum, at most about a millionth of the standard deviation of the kernel, to limit the rounding errors.
+    ///
+    /// Subtract the mean of inputs that are far from zero, such as timestamps, if you use [`Linear`](crate::kernel::Linear), [`Polynomial`](crate::kernel::Polynomial) or [`NeuralNetwork`](crate::kernel::NeuralNetwork): the fit can otherwise fail or treat the signal as noise.
+    /// The kernels that only depend on the difference between the inputs, such as [`Gaussian`](crate::kernel::Gaussian), do not need it.
+    ///
+    /// The fit finds a local optimum, which depends on the initial parameters.
     ///
     /// Good default values for `max_iter`, `tolerance` and `max_time` are `100`, `0.01` and `Duration::from_secs(3600)` (one hour).
     ///

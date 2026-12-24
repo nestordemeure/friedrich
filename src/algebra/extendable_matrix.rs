@@ -44,7 +44,7 @@ impl From<SavedMatrix> for EMatrix
     }
 }
 
-/// Some inputs, one per row.
+/// Several inputs, given to [`Kernel::kernel_batch`](crate::kernel::Kernel::kernel_batch) and [`Kernel::gradient_batch`](crate::kernel::Kernel::gradient_batch).
 #[derive(Clone, Copy, Debug)]
 pub struct Inputs<'a>
 {
@@ -61,6 +61,22 @@ pub struct Inputs<'a>
 
 impl<'a> Inputs<'a>
 {
+    /// Gives access to the rows of a matrix, use it to test your own kernels.
+    ///
+    /// It requires the matrix and its transpose, `matrix.transpose()`, as an input must be stored without gaps.
+    pub fn new(matrix: &'a DMatrix<f64>, transpose: &'a DMatrix<f64>) -> Self
+    {
+        assert_eq!((matrix.nrows(), matrix.ncols()),
+                   (transpose.ncols(), transpose.nrows()),
+                   "The second matrix should be the transpose of the first one.");
+        Inputs { columns: matrix.as_slice(),
+                 stride: matrix.nrows(),
+                 rows: transpose.as_slice(),
+                 start: 0,
+                 end: matrix.nrows(),
+                 ncols: matrix.ncols() }
+    }
+
     /// Returns the number of inputs.
     pub fn nrows(&self) -> usize
     {

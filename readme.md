@@ -10,7 +10,7 @@ Gaussian processes extract a lot of information from their training data and ret
 They can handle non-linear phenomena, take the noise of the data into account, and encode a prior on the output.
 This makes them an algorithm of choice when data is scarce or when you need uncertainty bars.
 
-However, the `O(n^3)` complexity of the training makes them unsuitable for large datasets.
+However, the time of the training grows with the cube of the number of samples, and its memory with the square: expect about a second for a thousand samples, and avoid more than a few thousand.
 
 ## Functionalities
 
@@ -37,7 +37,7 @@ cargo add friedrich
 It requires Rust 1.89 or newer. You will also need the following crates, in a compatible version, for some uses:
 
 - [rand](https://crates.io/crates/rand) `0.10` to sample from a model
-- [nalgebra](https://crates.io/crates/nalgebra) `0.35` to use its matrices or define your own kernels and priors
+- [nalgebra](https://crates.io/crates/nalgebra) `0.35` to use its matrices, define your own priors, or choose the starting point of the fit of your own kernels
 - [ndarray](https://crates.io/crates/ndarray) `0.17` to use its arrays
 
 The following features are available:
@@ -101,6 +101,8 @@ Input | Output | Description
 `DMatrix<f64>` | `DVector<f64>` | A [nalgebra](https://nalgebra.rs/) matrix with one row per sample.
 `ArrayBase<f64, Ix1>` | `f64` | A single sample stored in a [ndarray](https://crates.io/crates/ndarray) array (using the `friedrich_ndarray` feature).
 `ArrayBase<f64, Ix2>` | `Array1<f64>` | Each row is a sample (using the `friedrich_ndarray` feature).
+
+If your inputs have a single dimension, put each value in its own vector: `vec![vec![0.8], vec![1.2]]`.
 
 Implement the [Input trait](https://docs.rs/friedrich/latest/friedrich/trait.Input.html) to add your own pairs.
 

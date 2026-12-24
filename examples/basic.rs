@@ -11,8 +11,7 @@ fn main()
 
         // Predicts the mean and variance of a single point.
         let input = vec![1.];
-        let mean = gp.predict(&input);
-        let var = gp.predict_variance(&input);
+        let (mean, var) = gp.predict_mean_variance(&input);
         println!("prediction: {} ± {}", mean, var.sqrt());
 
         // Computes the likelihood of the model.
@@ -54,8 +53,7 @@ fn main()
 
         // Predicts the mean and variance of a single point.
         let input = vec![1., 0.4];
-        let mean = gp.predict(&input);
-        let var = gp.predict_variance(&input);
+        let (mean, var) = gp.predict_mean_variance(&input);
         println!("prediction: {} ± {}", mean, var.sqrt());
     }
 }
