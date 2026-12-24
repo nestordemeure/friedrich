@@ -51,9 +51,9 @@
 //!
 //! The cost of a gradient grows with the number of parameters.
 //! Prefer a [`Kernel`] with a manual gradient if you have more than a few parameters.
-//! It is also the only way to separate the constant of a kernel or to compute it in batches, see [the documentation of the kernels](crate::kernel#your-own-kernels).
+//! It is also the only way to share computations between inputs, see [the documentation of the kernels](crate::kernel#speed-up-the-computation).
 
-use super::kernel::Kernel;
+use super::kernel::{Inputs, Kernel};
 use nalgebra::{Const, DMatrix, DVector, U1};
 use num_dual::{Derivative, DualSVec64};
 
@@ -73,6 +73,15 @@ pub trait AutoDiffKernel<const N: usize>: Default
     /// The gradient is not finite where a function has no derivative, such as the square root of zero.
     /// It is also not finite for `x.powd(p)`, a power with a parameter as its exponent, if `x` is not strictly positive.
     fn evaluate<D: DualNum<Primitive = f64>>(&self, x: &[f64], y: &[f64], parameters: [D; N]) -> D;
+
+    /// Optional, computes the part of the covariance that is the same for all the inputs, from the parameters of the kernel.
+    /// `evaluate` must then return the covariance without this constant, see [`Kernel::constant`].
+    ///
+    /// For example, a kernel `ampl * exp(-d)` can return `ampl` here and `ampl * (-d).exp_m1()` in `evaluate`.
+    fn constant<D: DualNum<Primitive = f64>>(&self, _parameters: [D; N]) -> D
+    {
+        D::from(0.)
+    }
 
     /// Returns all the parameters of the kernel.
     fn get_parameters(&self) -> [f64; N];
@@ -101,6 +110,26 @@ pub trait AutoDiffKernel<const N: usize>: Default
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct AutoDiff<K, const N: usize>(pub K);
 
+impl<K: AutoDiffKernel<N>, const N: usize> AutoDiff<K, N>
+{
+    /// Returns the parameters, each one with a derivative of one for itself.
+    fn dual_parameters(&self) -> [DualSVec64<N>; N]
+    {
+        let values = self.0.get_parameters();
+        std::array::from_fn(|i| {
+            let mut derivative = nalgebra::SVector::<f64, N>::zeros();
+            derivative[i] = 1.;
+            DualSVec64::<N>::new(values[i], Derivative::some(derivative))
+        })
+    }
+}
+
+/// Returns the derivative of a value for each parameter.
+fn derivatives<const N: usize>(value: DualSVec64<N>) -> [f64; N]
+{
+    value.eps.unwrap_generic(Const::<N>, U1).into()
+}
+
 impl<K: AutoDiffKernel<N>, const N: usize> Kernel for AutoDiff<K, N>
 {
     fn nb_parameters(&self) -> usize
@@ -120,14 +149,41 @@ impl<K: AutoDiffKernel<N>, const N: usize> Kernel for AutoDiff<K, N>
 
     fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        let values = self.0.get_parameters();
-        let parameters = std::array::from_fn(|i| {
-            let mut derivative = nalgebra::SVector::<f64, N>::zeros();
-            derivative[i] = 1.;
-            DualSVec64::<N>::new(values[i], Derivative::some(derivative))
-        });
-        let result = self.0.evaluate(x, y, parameters);
-        gradient.copy_from_slice(result.eps.unwrap_generic(Const::<N>, U1).as_slice());
+        let result = self.0.evaluate(x, y, self.dual_parameters());
+        gradient.copy_from_slice(&derivatives(result));
+    }
+
+    fn constant(&self) -> f64
+    {
+        self.0.constant(self.0.get_parameters())
+    }
+
+    fn constant_gradient(&self, gradient: &mut [f64])
+    {
+        gradient.copy_from_slice(&derivatives(self.0.constant(self.dual_parameters())));
+    }
+
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        let parameters = self.0.get_parameters();
+        for (row, covariance) in covariances.iter_mut().enumerate()
+        {
+            *covariance = self.0.evaluate(x, inputs.row(row), parameters);
+        }
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        let nb_inputs = inputs.nrows();
+        let parameters = self.dual_parameters();
+        for row in 0..nb_inputs
+        {
+            let gradient = derivatives(self.0.evaluate(x, inputs.row(row), parameters));
+            for (p, value) in gradient.into_iter().enumerate()
+            {
+                gradients[p * nb_inputs + row] = value;
+            }
+        }
     }
 
     fn get_parameters(&self) -> Vec<f64>

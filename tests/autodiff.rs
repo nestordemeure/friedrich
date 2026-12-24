@@ -1,6 +1,6 @@
 use friedrich::autodiff::{AutoDiff, AutoDiffKernel, DualNum};
 use friedrich::gaussian_process::GaussianProcess;
-use friedrich::kernel::{Kernel, KernelArith, Matern2, RationalQuadratic, distance_squared};
+use friedrich::kernel::{Exponential, Kernel, KernelArith, Matern2, RationalQuadratic, distance_squared};
 
 #[derive(Default)]
 struct AutoMatern2(Matern2);
@@ -119,6 +119,51 @@ fn rational_quadratic_matches_manual_gradient()
 {
     check_same(RationalQuadratic::new(1.4, 0.7, 0.8),
                AutoDiff(AutoRationalQuadratic(RationalQuadratic::new(1.4, 0.7, 0.8))));
+}
+
+/// Separates its constant.
+#[derive(Default)]
+struct AutoExponential(Exponential);
+
+impl AutoDiffKernel<2> for AutoExponential
+{
+    fn evaluate<D: DualNum<Primitive = f64>>(&self, x: &[f64], y: &[f64], [ls, ampl]: [D; 2]) -> D
+    {
+        let distance = distance_squared(x, y).sqrt();
+        ampl.abs() * ((ls.clone() * ls * 2.).recip() * -distance).exp_m1()
+    }
+
+    fn constant<D: DualNum<Primitive = f64>>(&self, [_, ampl]: [D; 2]) -> D
+    {
+        ampl.abs()
+    }
+
+    fn get_parameters(&self) -> [f64; 2]
+    {
+        [self.0.ls, self.0.ampl]
+    }
+
+    fn set_parameters(&mut self, [ls, ampl]: [f64; 2])
+    {
+        self.0 = Exponential::new(ls, ampl);
+    }
+
+    fn rescale(&mut self, scale: f64) -> bool
+    {
+        self.0.rescale(scale)
+    }
+}
+
+#[test]
+fn constant_can_be_separated()
+{
+    for sign in [1., -1.]
+    {
+        let expected = Exponential::new(sign * 1.3, sign * 0.7);
+        let kernel = AutoDiff(AutoExponential(expected));
+        assert_eq!(kernel.constant(), expected.constant());
+        check_same(expected, kernel);
+    }
 }
 
 #[test]

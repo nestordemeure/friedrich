@@ -2123,6 +2123,36 @@ fn repeated_first_sample_supports_tiny_noises()
 }
 
 #[test]
+fn exact_outputs_are_fitted_precisely()
+{
+    use friedrich::kernel::{Matern2, NeuralNetwork};
+    fn check<K: friedrich::kernel::Kernel>(kernel: K, noise: Option<f64>, limit: f64)
+    {
+        let coordinate = |i: usize, step: f64| (i as f64 * step).fract() * 6. - 3.;
+        let input = |i| vec![coordinate(i, 0.7548776662466927), coordinate(i, 0.5698402909980532)];
+        let output = |x: &Vec<f64>| 0.2 * x[0] * x[0] + 0.1 * x[0] * x[1] - 0.1 * x[1];
+        let inputs: Vec<_> = (1..=60).map(input).collect();
+        let outputs: Vec<_> = inputs.iter().map(output).collect();
+        let tests: Vec<_> = (1000..1200).map(input).collect();
+        let mut builder =
+            GaussianProcess::builder(inputs, outputs).set_kernel(kernel).fit_kernel().fit_prior();
+        if let Some(noise) = noise
+        {
+            builder = builder.set_noise(noise);
+        }
+        let (means, variances) = builder.train().predict_mean_variance(&tests);
+        let errors: Vec<_> = means.iter().zip(&tests).map(|(mean, x)| mean - output(x)).collect();
+        let error = (errors.iter().map(|e| e * e).sum::<f64>() / 200.).sqrt();
+        let nb_inside = errors.iter().zip(&variances).filter(|(e, v)| e.abs() < 2. * v.sqrt()).count();
+        assert!(error < limit && nb_inside > 170,
+                "noise {noise:?}: error {error:e}, {nb_inside} right intervals");
+    }
+    check(Matern2::default(), Some(0.), 1e-5);
+    check(NeuralNetwork::default(), Some(0.), 1e-5);
+    check(NeuralNetwork::default(), None, 1e-5);
+}
+
+#[test]
 fn samples_vary_as_much_as_predicted()
 {
     use friedrich::kernel::SquaredExp;
