@@ -141,6 +141,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     ///
     /// These values are not modified by the fit.
     /// If they are different, the fit of the prior gives more weight to the most precise samples.
+    /// It relies on the kernel, thus fit it too unless you know its parameters.
     ///
     /// Avoid a noise that is computed from the measured value of its own sample, such as 10% of the output:
     /// the outputs that are too low by chance then look more precise, which biases the model towards low values.

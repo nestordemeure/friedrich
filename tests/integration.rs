@@ -1348,3 +1348,82 @@ fn prior_with_covariance_supports_difficult_inputs()
     let input = vec![1.7e9 + 86400. * 365., 0.1, 3e9, 3e9];
     assert!((gp.predict(&input) - truth(&input)).abs() < 1e-2, "{:?}", gp.prior());
 }
+
+#[test]
+fn prior_with_covariance_supports_linked_columns()
+{
+    use friedrich::prior::{LinearPrior, Prior};
+    // The sum of the columns is constant.
+    let values: Vec<_> = (0..30).map(|i| (i as f64 * 0.618034) % 1.).collect();
+    let inputs: Vec<_> = values.iter().map(|x| vec![20. + x, 80. - x]).collect();
+    let outputs: Vec<_> = values.iter()
+                                .enumerate()
+                                .map(|(i, x)| 1. + 2. * x + (3. * x).sin() + 0.001 * (i as f64 * 7.).sin())
+                                .collect();
+    let noises: Vec<_> = (0..30).map(|i| if i % 2 == 0 { 0.001 } else { 0.01 }).collect();
+    let gp = GaussianProcess::builder(inputs, outputs).set_sample_noises(&noises)
+                                                      .set_prior(LinearPrior::default(2))
+                                                      .fit_prior()
+                                                      .fit_kernel()
+                                                      .train();
+    assert!(gp.prior().weights.amax() < 10., "{:?}", gp.prior());
+    assert!((gp.predict(&vec![20.5, 79.5]) - gp.predict(&vec![20.5, 79.51])).abs() < 0.1);
+
+    // The same time in seconds and in hours, the rounding errors are large compared to the duration.
+    let inputs: Vec<_> =
+        values.iter().map(|x| vec![1.7e9 + 3600. * x, (1.7e9 + 3600. * x) / 3600.]).collect();
+    let outputs: Vec<_> = values.iter().map(|x| 1. + 2. * x).collect();
+    let gp = GaussianProcess::builder(inputs, outputs).set_sample_noises(&noises)
+                                                      .set_prior(LinearPrior::default(2))
+                                                      .fit_prior()
+                                                      .train();
+    let input = vec![1.7e9 + 7200., (1.7e9 + 7200.) / 3600.];
+    assert!((gp.predict(&input) - 5.).abs() < 0.01, "{} {:?}", gp.predict(&input), gp.prior());
+}
+
+#[test]
+fn predictions_are_updated_after_the_fit_of_the_prior()
+{
+    let (inputs, outputs, noises) = make_two_sensors();
+    let gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_sample_noises(&noises)
+                                                                      .fit_prior()
+                                                                      .fit_kernel()
+                                                                      .train();
+    // Computes everything again from the same parameters.
+    let mut expected = gp.clone();
+    expected.set_parameters(gp.prior().clone(), *gp.kernel(), gp.noise());
+    for (prediction, expected) in gp.predict(&inputs).iter().zip(expected.predict(&inputs))
+    {
+        assert!((prediction - expected).abs() < 1e-9, "{prediction} instead of {expected}");
+    }
+}
+
+#[test]
+fn linear_prior_finds_exact_lines()
+{
+    use friedrich::prior::{LinearPrior, Prior};
+    use nalgebra::{Cholesky, DMatrix, DVector};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    for (nb_samples, nb_columns) in [(1, 2), (2, 1), (3, 2), (3, 3), (3, 4), (5, 4), (30, 4), (30, 15)]
+    {
+        for seed in 0..200
+        {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut random = || rng.random_range(-1.0..1.0);
+            let inputs = DMatrix::from_fn(nb_samples, nb_columns, |_, _| random());
+            let weights = DVector::from_fn(nb_columns, |_, _| random());
+            let outputs = (&inputs * weights).add_scalar(3.);
+            let variances = DVector::from_fn(nb_samples, |i, _| if i % 2 == 0 { 1e-4 } else { 1. });
+            let covariance = Cholesky::new(DMatrix::from_diagonal(&variances)).unwrap();
+
+            let mut prior = LinearPrior::default(nb_columns);
+            prior.fit(&inputs, &outputs);
+            let error = (prior.prior(&inputs) - &outputs).amax();
+            assert!(error < 1e-10, "{nb_samples} samples, {nb_columns} columns, seed {seed}: {error}");
+            prior.fit_with_covariance(&inputs, &outputs, &covariance);
+            let error = (prior.prior(&inputs) - &outputs).amax();
+            assert!(error < 1e-10,
+                    "{nb_samples} samples, {nb_columns} columns, seed {seed}: {error} with covariance");
+        }
+    }
+}

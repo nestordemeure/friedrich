@@ -40,8 +40,8 @@
 //!
 //! Use the [`GaussianProcess::builder`] method to choose the kernel, the prior and the noise.
 
-use crate::algebra::{add_rows_cholesky_cov_matrix, make_cholesky_cov_matrix, make_covariance_matrix, EMatrix,
-                 EVector};
+use crate::algebra::{add_rows_cholesky_cov_matrix, is_constant, make_cholesky_cov_matrix, make_covariance_matrix,
+                 EMatrix, EVector};
 pub use crate::algebra::CholeskyError;
 use crate::conversion::Input;
 use crate::parameters::{kernel, kernel::Kernel, prior, prior::Prior};
@@ -710,8 +710,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Improves the prior with the covariance of the samples, if they have different known noises.
     fn fit_prior_with_covariance(&mut self) -> Result<(), CholeskyError>
     {
-        let has_different_noises =
-            self.sample_noises.as_ref().is_some_and(|noises| noises.iter().any(|&noise| noise != noises[0]));
+        let has_different_noises = self.sample_noises.as_ref().is_some_and(|noises| !is_constant(noises));
         if !has_different_noises
         {
             return Ok(());

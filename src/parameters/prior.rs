@@ -168,23 +168,103 @@ impl LinearPrior
     }
 }
 
-/// Centers and scales each column, otherwise a slope can be lost in the rounding errors of large inputs.
-/// Returns the new columns, the means that were subtracted and the scales by which the columns were multiplied.
-fn center_and_scale<S: Storage<f64, Dyn, Dyn>>(inputs: &SMatrix<S>)
-                                               -> (DMatrix<f64>, DVector<f64>, DVector<f64>)
+/// The directions in which some inputs vary.
+struct Directions
 {
-    let mut inputs = inputs.clone_owned();
-    let means = DVector::from_iterator(inputs.ncols(), inputs.column_iter().map(|column| column.mean()));
-    let mut scales = DVector::zeros(inputs.ncols());
-    for (i, mut column) in inputs.column_iter_mut().enumerate()
+    /// One direction per column, they are orthogonal and have a norm of one.
+    basis: DMatrix<f64>,
+    /// Converts the coefficients of the directions to the weights of the inputs.
+    to_weights: DMatrix<f64>,
+    /// The mean of each input.
+    means: DVector<f64>
+}
+
+impl Directions
+{
+    /// Uses a singular value decomposition: inputs - means = basis * singular values * transpose(v)
+    fn new<S: Storage<f64, Dyn, Dyn>>(inputs: &SMatrix<S>) -> Self
     {
-        let is_constant = is_constant(&column);
-        column.add_scalar_mut(-means[i]);
-        // A constant column has no influence, only its rounding errors are left.
-        scales[i] = if is_constant { 0. } else { 1. / column.norm() };
-        column.scale_mut(scales[i]);
+        // Centers and scales the inputs, otherwise a slope can be lost in the rounding errors of large inputs.
+        let mut values = inputs.clone_owned();
+        let (nb_samples, nb_columns) = values.shape();
+        let means = DVector::from_iterator(nb_columns, values.column_iter().map(|column| column.mean()));
+        let mut scales = DVector::zeros(nb_columns);
+        // Ratio between singular values under which a direction only contains rounding errors.
+        let mut tolerance = 1e-12f64;
+        for (i, mut column) in values.column_iter_mut().enumerate()
+        {
+            let is_constant = is_constant(&column);
+            let rounding_error = f64::EPSILON * column.amax() * (nb_samples as f64).sqrt();
+            column.add_scalar_mut(-means[i]);
+            // A constant column has no influence, only its rounding errors are left.
+            scales[i] = if is_constant { 0. } else { 1. / column.norm() };
+            column.scale_mut(scales[i]);
+            tolerance = tolerance.max(rounding_error * scales[i]);
+        }
+
+        let v = orthogonalize_columns(&mut values);
+        let singular_values: Vec<_> = values.column_iter().map(|column| column.norm()).collect();
+        let largest = singular_values.iter().copied().fold(0., f64::max);
+        let mut order: Vec<_> =
+            (0..nb_columns).filter(|&i| singular_values[i] > tolerance * largest).collect();
+        // There is one direction less than the number of samples, as the inputs are centered.
+        order.sort_by(|&i, &j| singular_values[j].total_cmp(&singular_values[i]));
+        order.truncate(nb_samples.saturating_sub(1));
+
+        let basis = DMatrix::from_fn(nb_samples, order.len(), |row, i| {
+            values[(row, order[i])] / singular_values[order[i]]
+        });
+        let to_weights = DMatrix::from_fn(nb_columns, order.len(), |row, i| {
+            scales[row] * v[(row, order[i])] / singular_values[order[i]]
+        });
+        Directions { basis, to_weights, means }
     }
-    (inputs, means, scales)
+}
+
+/// Multiplies a matrix by a rotation `v` that makes its columns orthogonal, returns `v`.
+///
+/// This is the [one-sided Jacobi algorithm](https://en.wikipedia.org/wiki/Singular_value_decomposition#One-sided_Jacobi_algorithm).
+/// We do not use the decomposition of nalgebra, as it can be wrong for small matrices.
+fn orthogonalize_columns(matrix: &mut DMatrix<f64>) -> DMatrix<f64>
+{
+    let nb_columns = matrix.ncols();
+    let mut v = DMatrix::identity(nb_columns, nb_columns);
+    // It usually converges in less than ten iterations.
+    for _ in 0..50
+    {
+        let mut is_orthogonal = true;
+        for i in 0..nb_columns
+        {
+            for j in (i + 1)..nb_columns
+            {
+                let (norm_i, norm_j) = (matrix.column(i).norm_squared(), matrix.column(j).norm_squared());
+                let product = matrix.column(i).dot(&matrix.column(j));
+                if product.abs() <= f64::EPSILON * (norm_i * norm_j).sqrt()
+                {
+                    continue;
+                }
+                is_orthogonal = false;
+                let zeta = (norm_j - norm_i) / (2. * product);
+                let tangent = zeta.signum() / (zeta.abs() + zeta.hypot(1.));
+                let cosine = 1. / tangent.hypot(1.);
+                let sine = cosine * tangent;
+                for m in [&mut *matrix, &mut v]
+                {
+                    for row in 0..m.nrows()
+                    {
+                        let (a, b) = (m[(row, i)], m[(row, j)]);
+                        m[(row, i)] = cosine * a - sine * b;
+                        m[(row, j)] = sine * a + cosine * b;
+                    }
+                }
+            }
+        }
+        if is_orthogonal
+        {
+            break;
+        }
+    }
+    v
 }
 
 impl Prior for LinearPrior
@@ -206,59 +286,38 @@ impl Prior for LinearPrior
                                                                           training_inputs: &SMatrix<SM>,
                                                                           training_outputs: &SVector<SV>)
     {
-        let (inputs, means, scales) = center_and_scale(training_inputs);
-
+        let Directions { basis, to_weights, means } = Directions::new(training_inputs);
         let mean_output = training_outputs.mean();
-        self.weights = DVector::zeros(inputs.ncols());
-        if !(mean_output.is_finite() && inputs.iter().all(|x| x.is_finite()))
-        {
-            // The SVD does not support these values, the model will report an error.
-            self.intercept = f64::NAN;
-            return;
-        }
-        if inputs.ncols() > 0
-        {
-            // Solve linear system using an SVD decomposition.
-            let svd = inputs.svd(true, true);
-            // Ignores the directions in which the inputs do not vary.
-            let epsilon = 1e-12 * svd.singular_values.max();
-            let outputs = training_outputs.add_scalar(-mean_output);
-            let weights = svd.solve(&outputs, epsilon).expect("Linear prior fit : solve failed.");
-            self.weights = weights.component_mul(&scales);
-        }
+        // The directions are orthogonal, thus their coefficients are independent.
+        self.weights = to_weights * basis.tr_mul(&training_outputs.add_scalar(-mean_output));
         self.intercept = mean_output - self.weights.dot(&means);
-
-        // TODO This could use a faster QR decomposition, but nalgebra cannot solve non-square systems with it
-        //  (https://github.com/dimforge/nalgebra/issues/672).
     }
+
     /// Performs a generalized linear fit to set the value of the prior.
     fn fit_with_covariance<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
                                                                                           training_inputs: &SMatrix<SM>,
                                                                                           training_outputs: &SVector<SV>,
                                                                                           covariance: &Cholesky<f64, Dyn>)
     {
-        let (inputs, means, scales) = center_and_scale(training_inputs);
-        // The first column is the constant term, with the same norm as the others.
-        let scale = 1. / (inputs.nrows() as f64).sqrt();
-        let inputs = inputs.insert_column(0, scale);
+        // The directions must be found before the multiplication by the covariance, which increases the rounding errors.
+        let Directions { basis, to_weights, means } = Directions::new(training_inputs);
+        // The first column is the constant term.
+        let constant = 1. / (basis.nrows() as f64).sqrt();
+        let basis = basis.insert_column(0, constant);
 
         // The errors are independent, with the same variance, once multiplied by l^-1 where covariance = l * transpose(l)
         let l = covariance.l_dirty();
-        let solve = "The covariance matrix is singular.";
-        let inputs = l.solve_lower_triangular(&inputs).expect(solve);
-        let outputs = l.solve_lower_triangular(training_outputs).expect(solve);
-        if !(outputs.iter().all(|y| y.is_finite()) && inputs.iter().all(|x| x.is_finite()))
+        let singular = "The covariance matrix is singular.";
+        let qr = l.solve_lower_triangular(&basis).expect(singular).qr();
+        let outputs = l.solve_lower_triangular(training_outputs).expect(singular);
+        let Some(coefficients) = qr.r().solve_upper_triangular(&qr.q().tr_mul(&outputs))
+        else
         {
-            // The SVD does not support these values, the model will report an error.
+            // The inputs are not finite, the model will report an error.
             self.intercept = f64::NAN;
             return;
-        }
-
-        // Ignores the directions in which the inputs do not vary.
-        let svd = inputs.svd(true, true);
-        let epsilon = 1e-12 * svd.singular_values.max();
-        let weights = svd.solve(&outputs, epsilon).expect("Linear prior fit : solve failed.");
-        self.weights = weights.rows(1, scales.nrows()).component_mul(&scales);
-        self.intercept = weights[0] * scale - self.weights.dot(&means);
+        };
+        self.weights = to_weights * coefficients.rows(1, coefficients.nrows() - 1);
+        self.intercept = coefficients[0] * constant - self.weights.dot(&means);
     }
 }
