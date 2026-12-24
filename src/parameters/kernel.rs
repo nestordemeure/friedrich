@@ -2780,6 +2780,7 @@ impl Default for NeuralNetwork
 impl NeuralNetwork
 {
     /// Computes the kernel without its constant and its amplitude, from the dot products of the inputs.
+    #[inline(always)]
     fn similarity(&self, xy: f64, xx: f64, yy: f64) -> f64
     {
         // The constant is the value of the kernel when the inputs are zero.
@@ -2809,7 +2810,16 @@ impl NeuralNetwork
         // formula: angle - angle0 = atan(sin(angle - angle0) / cos(angle - angle0))
         let difference_sine = difference * (cosine0 + sine0 * (sine + sine0) / (cosine + cosine0));
         let difference_cosine = cosine * cosine0 + sine * sine0;
-        std::f64::consts::FRAC_2_PI * difference_sine.atan2(difference_cosine)
+        // The arcsine is faster, but it is not precise when the sine is close to one.
+        let angle = if difference_sine.abs() < 0.7 && difference_cosine > 0.
+        {
+            difference_sine.asin()
+        }
+        else
+        {
+            difference_sine.atan2(difference_cosine)
+        };
+        std::f64::consts::FRAC_2_PI * angle
     }
 
     /// Computes the derivative of the kernel for each parameter, without its constant, from the dot products of the inputs.
