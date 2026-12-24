@@ -89,6 +89,8 @@ let gp = GaussianProcess::builder(training_inputs, training_outputs)
     .train();
 ```
 
+If your inputs have different units or scales, use a kernel with one length scale per input, such as [GaussianArd](https://docs.rs/friedrich/latest/friedrich/kernel/struct.GaussianArd.html).
+
 ## Inputs
 
 Most methods of this library work with the following `input -> output` pairs:

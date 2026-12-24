@@ -78,8 +78,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         self.prior.set_weights(&weights);
         let prior_outputs = self.prior.prior(&inputs);
-        let rounding_errors = functions.abs() * weights.abs() * 1e-8;
-        assert!((0..expected.nrows()).all(|i| (prior_outputs[i] - expected[i]).abs() <= rounding_errors[i]),
+        // Detects the mistakes of a user-defined prior, the margin accepts all rounding errors.
+        let tolerance = 1e-5 * (functions.abs() * weights.abs()).max();
+        assert!((&prior_outputs - expected).amax() <= tolerance,
                 "The outputs of the prior should be equal to `functions * weights`.");
         self.training_outputs.assign(&(outputs - prior_outputs));
         Ok(())

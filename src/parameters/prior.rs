@@ -101,7 +101,7 @@ pub trait Prior
     /// The model can then fit the weights and include their uncertainty in the predictions.
     /// This is known as [universal kriging](https://en.wikipedia.org/wiki/Kriging#Universal).
     ///
-    /// If you implement it, also implement [`Prior::set_weights`]. The prior must be equal to `functions * weights`: if it also has a fixed part, subtract that part from the outputs before the training.
+    /// If you implement it, also implement [`Prior::set_weights`]. The prior must be equal to `functions * weights`: if it also has a fixed part, subtract that part from the outputs before the training. The fit panics if they are different.
     fn functions<S: Storage<f64, Dyn, Dyn>>(&self, _inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
     {
         None

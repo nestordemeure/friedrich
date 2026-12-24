@@ -1788,3 +1788,67 @@ fn prior_that_mixes_its_weights_is_rejected()
                                              .fit_prior()
                                              .train();
 }
+
+/// `slope * t + offset`, or a sine if there is a period. Its functions are computed differently from its outputs.
+#[derive(Clone)]
+struct RoundedPrior
+{
+    weight: f64,
+    period: Option<f64>
+}
+
+impl friedrich::prior::Prior for RoundedPrior
+{
+    fn default(_input_dimension: usize) -> Self
+    {
+        RoundedPrior { weight: 0., period: None }
+    }
+
+    fn prior<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &friedrich::SMatrix<S>) -> nalgebra::DVector<f64>
+    {
+        inputs.column(0).map(|x| match self.period
+                        {
+                            Some(period) => self.weight * (std::f64::consts::TAU / period * x).sin(),
+                            None => self.weight * x - self.weight * 1.7e9
+                        })
+    }
+
+    fn functions<S: Storage<f64, Dyn, Dyn>>(&self,
+                                            inputs: &friedrich::SMatrix<S>)
+                                            -> Option<nalgebra::DMatrix<f64>>
+    {
+        Some(nalgebra::DMatrix::from_fn(inputs.nrows(), 1, |row, _| {
+                 let x: f64 = inputs[(row, 0)];
+                 match self.period
+                 {
+                     Some(period) => (std::f64::consts::TAU * x / period).sin(),
+                     None => x - 1.7e9
+                 }
+             }))
+    }
+
+    fn set_weights(&mut self, weights: &nalgebra::DVector<f64>)
+    {
+        self.weight = weights[0];
+    }
+}
+
+#[test]
+fn rounding_errors_of_a_prior_are_accepted()
+{
+    // All the functions are zero for some of the inputs.
+    for period in [Some(7.), Some(12.), Some(30.), Some(52.), None]
+    {
+        let input = |i: usize| vec![i as f64 + if period.is_none() { 1.7e9 } else { 0. }];
+        let output = |i: usize| (i as f64 * 0.9).sin() + 0.1 * (i as f64 * 7.).cos();
+        let mut gp = GaussianProcess::builder((0..6).map(input).collect::<Vec<_>>(), (0..6).map(output).collect())
+            .set_prior(RoundedPrior { weight: 0., period })
+            .fit_prior()
+            .train();
+        for i in 6..100
+        {
+            gp.add_samples(&input(i), &output(i));
+        }
+        assert!(gp.predict(&input(100)).is_finite());
+    }
+}

@@ -65,6 +65,27 @@ use fitted_prior::FittedPrior;
 mod saved;
 
 /// A gaussian process that can be used to make predictions based on its training data.
+#[cfg_attr(
+           feature = "friedrich_serde",
+           doc = r#"
+Use [serde](https://serde.rs/) to save and load a model, for example with [serde_json](https://crates.io/crates/serde_json):
+
+```rust
+use friedrich::gaussian_process::GaussianProcess;
+use friedrich::kernel::Gaussian;
+use friedrich::prior::ConstantPrior;
+
+# let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
+# let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
+let gp = GaussianProcess::default(training_inputs, training_outputs);
+let json = serde_json::to_string(&gp).unwrap();
+
+// The type contains the kernel and the prior of the model.
+let loaded: GaussianProcess<Gaussian, ConstantPrior> = serde_json::from_str(&json).unwrap();
+assert_eq!(loaded.predict(&vec![1.0]), gp.predict(&vec![1.0]));
+```
+"#
+)]
 #[derive(Clone)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "friedrich_serde",
@@ -138,6 +159,8 @@ fn check_outputs(outputs: &DVector<f64>) -> Result<(), CholeskyError>
 impl GaussianProcess<kernel::Gaussian, prior::ConstantPrior>
 {
     /// Returns a gaussian process with a Gaussian kernel and a constant prior, both fitted to the data.
+    ///
+    /// If the inputs have different units or scales, use [`GaussianProcess::builder`] with a kernel such as [`GaussianArd`](kernel::GaussianArd), which has one length scale per input.
     ///
     /// ```rust
     /// # use friedrich::gaussian_process::GaussianProcess;
