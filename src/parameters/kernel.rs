@@ -1488,7 +1488,8 @@ impl Kernel for RationalQuadratic
                                                                     x2: &SRowVector<S2>)
                                                                     -> f64
     {
-        let alpha = self.alpha.abs();
+        // The minimum avoids a division by zero, the kernel is constant if alpha is zero.
+        let alpha = self.alpha.abs().max(1e-100);
         let x = distance_squared(x1, x2) / (2. * self.ls.powi(2) * alpha);
         // Equal to (1 + x)^-alpha, without the rounding errors of 1 + x that a large alpha amplifies.
         self.ampl.abs() * (-alpha * x.ln_1p()).exp()
@@ -2355,12 +2356,16 @@ mod tests
     }
 
     #[test]
-    fn rational_quadratic_with_a_large_alpha_is_a_squared_exponential()
+    fn rational_quadratic_accepts_extreme_alphas()
     {
         let x1 = RowDVector::from_vec(vec![0.5, 1.0]);
         let x2 = RowDVector::from_vec(vec![1.5, -0.3]);
         let expected = SquaredExp::new(1.3, 0.7).kernel(&x1, &x2);
         assert!((RationalQuadratic::new(1e12, 1.3, 0.7).kernel(&x1, &x2) - expected).abs() < 1e-10);
+        for x in [&x1, &x2]
+        {
+            assert!((RationalQuadratic::new(0., 1.3, 0.7).kernel(&x1, x) - 0.7).abs() < 1e-12);
+        }
     }
 
     fn check_large_distances<K: Kernel>(name: &str, kernel: K)
