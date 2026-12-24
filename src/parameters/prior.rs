@@ -62,7 +62,7 @@
 //! }
 //!
 //! let training_inputs: Vec<_> = (0..20).map(|i| vec![0.1 * i as f64]).collect();
-//! let training_outputs: Vec<_> = training_inputs.iter().map(|x| 1. + x[0] * x[0] + 0.1 * (9. * x[0]).sin()).collect();
+//! let training_outputs: Vec<_> = training_inputs.iter().map(|x| 1. + x[0] * x[0]).collect();
 //! let gp = GaussianProcess::builder(training_inputs, training_outputs).set_prior(Parabola { weights: DVector::zeros(3) })
 //!                                                                     .fit_prior()
 //!                                                                     .fit_kernel()
@@ -70,7 +70,7 @@
 //!
 //! // The model extrapolates with the parabola.
 //! let prediction = gp.predict(&vec![4.]);
-//! assert!((prediction - 17.).abs() < 1.5);
+//! assert!((prediction - 17.).abs() < 0.1);
 //! ```
 
 use crate::algebra::{OrthonormalBasis, SMatrix, SVector};

@@ -178,6 +178,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     ///
     /// The fit runs for a maximum of `max_iter` iterations and stops prematurely if the next one should improve the log-likelihood by less than `tolerance`
     /// or if it runs for more than `max_time`, which is checked between iterations.
+    /// If the fit starts again with other parameters, `max_iter` applies to each start and `max_time` to all of them.
     /// A smaller `tolerance` gives more precise parameters.
     pub fn set_fit_parameters(self, max_iter: usize, tolerance: f64, max_time: Duration) -> Self
     {
@@ -188,6 +189,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     /// The fitting will be done when the `train` method is called.
     ///
     /// Most kernels first replace their length scale and amplitude by an estimate based on the data.
+    /// If the fit concludes that the outputs are mostly noise, it starts again with shorter length scales, in case the signal varies quickly, and keeps the most likely result.
     /// To start from your own values, train the model without this method then call [`GaussianProcess::fit_parameters`].
     pub fn fit_kernel(self) -> Self
     {
@@ -229,8 +231,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
         let residuals = &self.training_outputs - self.prior.prior(&self.training_inputs);
         let is_negligible = residuals.amax() <= 1e-14 * self.training_outputs.amax();
         let outputs = if is_negligible { &self.training_outputs } else { &residuals };
+        let mut shorter_starts = vec![];
         if self.should_fit_kernel
         {
+            // The length scales are proportional to the inputs.
+            for scale in [1. / 4., 1. / 16.]
+            {
+                self.kernel.heuristic_fit(&(&self.training_inputs * scale), outputs);
+                shorter_starts.push(self.kernel.get_parameters());
+            }
             self.kernel.heuristic_fit(&self.training_inputs, outputs);
         }
 
@@ -258,8 +267,11 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
                                                          self.training_outputs)?;
 
         gp.is_prior_fitted = self.should_fit_prior;
-        // Fits the kernel, if requested, then updates the weights of the prior.
-        gp.try_fit_parameters(false, self.should_fit_kernel, self.max_iter, self.tolerance, self.max_time)?;
+        if self.should_fit_kernel
+        {
+            gp.optimize_from_several_starts(&shorter_starts, self.max_iter, self.tolerance, self.max_time)?;
+        }
+        gp.update_predictions()?;
         Ok(gp)
     }
 }

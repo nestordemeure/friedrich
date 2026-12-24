@@ -1684,6 +1684,10 @@ fn failed_updates_of_a_fitted_prior_have_no_effect()
     let prior = LinearPrior::default(2);
     assert!(gp.try_set_parameters(prior, SquaredExp::new(1., f64::NAN), 0.1).is_err());
     assert_eq!(gp.predict_mean_variance(&new_inputs), expected);
+    // The prior is still fitted.
+    let mut updated = gp.clone();
+    updated.set_kernel(*gp.kernel(), gp.noise());
+    assert!((updated.predict_variance(&new_inputs)[1] / expected.1[1] - 1.).abs() < 1e-6);
 
     gp.add_samples(&vec![2.5, 0.3], &1.);
     assert!(gp.predict(&vec![1., 1.]).is_finite());
@@ -1852,4 +1856,81 @@ fn builder_limits_the_duration_of_the_fit()
     let without_limit = train(100, Duration::from_secs(3600));
     let without_time = train(100, Duration::ZERO);
     assert!(without_time < without_limit - 0.1, "{without_time} {without_limit}");
+}
+
+#[test]
+#[should_panic(expected = "should be equal to `functions * weights`")]
+fn prior_with_a_small_fixed_part_is_rejected()
+{
+    let (inputs, outputs) = make_noisy_sine();
+    GaussianProcess::builder(inputs, outputs).set_prior(PolynomialPrior::new(2, 0.01, false))
+                                             .fit_prior()
+                                             .train();
+}
+
+/// The prior `weight * ln(x)`, which is zero if the logarithm is not defined.
+#[derive(Clone)]
+struct LogarithmPrior(f64);
+
+impl friedrich::prior::Prior for LogarithmPrior
+{
+    fn prior<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &friedrich::SMatrix<S>) -> nalgebra::DVector<f64>
+    {
+        inputs.column(0).map(|x| if x > 0. { self.0 * x.ln() } else { 0. })
+    }
+
+    fn functions<S: Storage<f64, Dyn, Dyn>>(&self,
+                                            inputs: &friedrich::SMatrix<S>)
+                                            -> Option<nalgebra::DMatrix<f64>>
+    {
+        Some(nalgebra::DMatrix::from_fn(inputs.nrows(), 1, |row, _| inputs[(row, 0)].ln()))
+    }
+
+    fn set_weights(&mut self, weights: &nalgebra::DVector<f64>)
+    {
+        self.0 = weights[0];
+    }
+}
+
+#[test]
+fn functions_that_are_not_finite_are_an_error()
+{
+    let inputs: Vec<_> = (0..20).map(|i| vec![0.5 * i as f64]).collect();
+    let outputs: Vec<_> = (0..20).map(|i| (i as f64).sqrt()).collect();
+    let builder = |inputs: &[Vec<f64>], outputs: &[f64]| {
+        GaussianProcess::builder(inputs.to_vec(), outputs.to_vec()).set_prior(LogarithmPrior(0.))
+                                                                   .set_noise(0.1)
+    };
+    // The first input is zero.
+    assert!(builder(&inputs, &outputs).fit_prior().try_train().is_err());
+
+    let mut gp = builder(&inputs[1..], &outputs[1..]).fit_prior().train();
+    let expected = gp.predict_mean_variance(&inputs[1..].to_vec());
+    assert!(gp.try_add_samples(&inputs[0], &outputs[0]).is_err());
+    assert_eq!(gp.predict_mean_variance(&inputs[1..].to_vec()), expected);
+
+    let mut gp = builder(&inputs, &outputs).train();
+    let expected = gp.predict_mean_variance(&inputs);
+    assert!(gp.try_fit_parameters(true, true, 100, 0.01, std::time::Duration::from_secs(60)).is_err());
+    assert_eq!(gp.predict_mean_variance(&inputs), expected);
+}
+
+#[test]
+fn fast_oscillations_are_not_mistaken_for_noise()
+{
+    for nb_periods in [2., 6., 8., 12.]
+    {
+        let signal = |x: f64| (std::f64::consts::TAU * nb_periods * x).sin();
+        for noise in [0., 0.3]
+        {
+            let inputs: Vec<_> = (0..100).map(|i| vec![i as f64 / 99.]).collect();
+            let outputs: Vec<_> =
+                (0..100).map(|i| signal(i as f64 / 99.) + noise * (i as f64 * 7.3).sin()).collect();
+            let gp = GaussianProcess::default(inputs, outputs);
+            assert!(gp.noise() < 0.4, "{nb_periods} periods, noise {noise}: {}", gp.noise());
+            let prediction: f64 = gp.predict(&vec![0.52]);
+            let error = (prediction - signal(0.52)).abs();
+            assert!(error < 0.05 + noise, "{nb_periods} periods, noise {noise}: error of {error}");
+        }
+    }
 }

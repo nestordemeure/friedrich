@@ -744,7 +744,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     ///
     /// Good default values for `max_iter`, `tolerance` and `max_time` are `100`, `0.01` and `Duration::from_secs(3600)` (one hour).
     ///
-    /// Note that, if the `noise` parameter ends up unnaturally large after the fit, it is a good sign that the kernel is not adapted to the data.
+    /// Note that, if the `noise` parameter ends up unnaturally large after the fit, it is a good sign that the kernel is not adapted to the data or that its initial length scale is too large.
     ///
     /// Panics if a value that is not finite blocks the fit, see [`GaussianProcess::try_fit_parameters`].
     pub fn fit_parameters(&mut self,

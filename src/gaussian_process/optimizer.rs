@@ -246,6 +246,52 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         self.try_improve(&new_parameters, basis, likelihood).unwrap_or(likelihood)
     }
 
+    /// Same as `optimize_parameters`, but starts again from other parameters of the kernel if the result considers that the outputs are mostly noise.
+    /// Keeps the parameters with the best likelihood.
+    ///
+    /// A fit that starts with a length scale that is too large can mistake a signal that varies quickly for noise.
+    pub(super) fn optimize_from_several_starts(&mut self,
+                                               other_starts: &[Vec<f64>],
+                                               max_iter: usize,
+                                               tolerance: f64,
+                                               max_time: Duration)
+                                               -> Result<(), CholeskyError>
+    {
+        let time_start = Utc::now();
+        let first_noise = self.noise;
+        self.optimize_parameters(max_iter, tolerance, max_time)?;
+
+        let basis = self.prior_basis()?;
+        let variance = output_variance(&self.training_outputs.as_vector());
+        for start in other_starts
+        {
+            let duration = (Utc::now() - time_start).to_std().unwrap_or_default();
+            let is_mostly_noise = variance > 0. && self.noise * self.noise > 0.5 * variance;
+            if !is_mostly_noise || duration >= max_time
+            {
+                break;
+            }
+            let likelihood = self.fit_likelihood(basis.as_ref());
+            let previous_parameters = self.kernel.get_parameters();
+            let previous_noise = std::mem::replace(&mut self.noise, first_noise);
+            let previous_cholesky = self.covmat_cholesky.clone();
+            self.kernel.set_parameters(start);
+            let result =
+                self.make_cholesky().and_then(|cholesky| {
+                                        self.covmat_cholesky = cholesky;
+                                        self.optimize_parameters(max_iter, tolerance, max_time - duration)
+                                    });
+            let is_better = result.is_ok() && self.fit_likelihood(basis.as_ref()) > likelihood;
+            if !is_better
+            {
+                self.kernel.set_parameters(&previous_parameters);
+                self.noise = previous_noise;
+                self.covmat_cholesky = previous_cholesky;
+            }
+        }
+        Ok(())
+    }
+
     /// Fits the parameters of the kernel and the noise.
     ///
     /// Runs for a maximum of `max_iter` iterations, each one tests new parameters.
@@ -388,6 +434,35 @@ mod tests
                 assert!((gradient[p] - expected).abs() < 1e-5 * (1. + expected.abs()),
                         "parameter {p}: {} instead of {expected}",
                         gradient[p]);
+            }
+        }
+    }
+
+    #[test]
+    fn rescaled_covariance_has_the_best_scale()
+    {
+        let inputs: Vec<_> = (0..12).map(|i| vec![(i as f64 * 0.7).sin(), (i as f64 * 1.3).cos()]).collect();
+        let outputs: Vec<_> = inputs.iter().map(|x| 1. + 20. * x[0] + 5. * (3. * x[1]).sin()).collect();
+        for is_prior_fitted in [false, true]
+        {
+            let mut gp =
+                GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(SquaredExp::new(0.8,
+                                                                                                     1.))
+                                                                         .set_noise(0.3)
+                                                                         .set_prior(LinearPrior::default(2))
+                                                                         .train();
+            gp.is_prior_fitted = is_prior_fitted;
+            let basis = gp.prior_basis().unwrap();
+            let start = gp.fit_likelihood(basis.as_ref());
+            let best = gp.rescale_covariance(basis.as_ref(), start);
+            assert!(best > start);
+            let (kernel, noise) = (gp.kernel, gp.noise);
+            for scale in [0.98, 1.02]
+            {
+                gp.kernel = SquaredExp::new(kernel.ls, kernel.ampl * scale);
+                gp.noise = noise * f64::sqrt(scale);
+                gp.covmat_cholesky = gp.make_cholesky().unwrap();
+                assert!(gp.fit_likelihood(basis.as_ref()) < best, "fitted {is_prior_fitted}, scale {scale}");
             }
         }
     }
