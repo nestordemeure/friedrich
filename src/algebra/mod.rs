@@ -3,9 +3,11 @@
 //! Various internal operations
 
 mod extendable_matrix;
+mod orthonormal;
 #[cfg(feature = "friedrich_serde")]
 pub mod serialization;
 pub use extendable_matrix::{EMatrix, EVector};
+pub use orthonormal::OrthonormalBasis;
 
 use crate::parameters::kernel::Kernel;
 use nalgebra::{storage::Storage, Cholesky, DMatrix, DVector, Dyn, Matrix, ViewStorage, U1};

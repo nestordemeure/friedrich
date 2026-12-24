@@ -2,6 +2,9 @@
 //!
 //! The fit maximizes the marginal log-likelihood of the parameters (which lets us use all the data without bothering with cross-validation).
 //!
+//! If the prior is also fitted, we use the [restricted likelihood](https://en.wikipedia.org/wiki/Restricted_maximum_likelihood), which does not depend on the weights of the prior.
+//! Otherwise the prior would hide a part of the variations of the outputs, and the kernel would underestimate them.
+//!
 //! We use a second order method: the curvature of the likelihood gives the size and the direction of each step.
 //! The exact curvature requires the second derivatives of the kernel.
 //! Instead, we use the *average information* which only requires its gradient, see [Average Information REML](https://doi.org/10.2307/2533274).
@@ -12,8 +15,9 @@
 use chrono::{Duration, Utc};
 use nalgebra::{DMatrix, DVector};
 
+use super::fitted_prior::FittedPrior;
 use super::GaussianProcess;
-use crate::algebra::{inverse_cholesky, output_variance, CholeskyError};
+use crate::algebra::{inverse_cholesky, output_variance, CholeskyError, OrthonormalBasis};
 use crate::parameters::{kernel::Kernel, prior::Prior};
 
 /// Computes the step that maximizes a quadratic approximation of the likelihood, reduced by a damping.
@@ -43,11 +47,31 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         parameter == 0. || self.can_change_sign(index)
     }
 
+    /// Computes the value maximized by the fit: the likelihood, restricted if the prior has a basis.
+    fn fit_likelihood(&self, basis: Option<&OrthonormalBasis>) -> f64
+    {
+        // formula: likelihood + 1/2 ( transpose(output) * u * transpose(u) * output - log|transpose(basis) * K^-1 * basis| + size(basis)*log(2*pi) )
+        // u * transpose(u) = K^-1 * basis * (transpose(basis) * K^-1 * basis)^-1 * transpose(basis) * K^-1
+        let mut result = self.likelihood();
+        if let Some(basis) = basis
+        {
+            let FittedPrior { q, r, .. } = self.make_fitted_prior(basis);
+            let explained = q.tr_mul(&self.solve_l(&self.training_outputs.as_vector())).norm_squared();
+            let complexity = 2. * r.diagonal().iter().map(|d| d.abs().ln()).sum::<f64>();
+            let normalization = (q.ncols() as f64) * (2. * std::f64::consts::PI).ln();
+            result += (explained - complexity + normalization) / 2.;
+        }
+        result
+    }
+
     /// Computes the gradient of the marginal log-likelihood and its curvature, for a step on each parameter.
     ///
     /// The last parameter is the noise.
     /// Also returns the derivative of each parameter for its step.
-    fn likelihood_derivatives(&self, parameters: &[f64]) -> (DVector<f64>, DMatrix<f64>, Vec<f64>)
+    fn likelihood_derivatives(&self,
+                              parameters: &[f64],
+                              basis: Option<&OrthonormalBasis>)
+                              -> (DVector<f64>, DMatrix<f64>, Vec<f64>)
     {
         // formulas:
         // gradient(i) = 1/2 ( transpose(alpha) * dp_i * alpha - trace(K^-1 * dp_i) )
@@ -55,8 +79,21 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         // K = cov(train,train)
         // alpha = K^-1 * output
         // dp_i = gradient(K, step on parameter i)
-        let cov_inv = inverse_cholesky(&self.covmat_cholesky);
-        let alpha = self.covmat_cholesky.solve(&self.training_outputs.as_vector());
+        // The restricted likelihood has the same formulas, with K^-1 - u * transpose(u) instead of K^-1.
+        let mut cov_inv = inverse_cholesky(&self.covmat_cholesky);
+        let mut alpha = self.covmat_cholesky.solve(&self.training_outputs.as_vector());
+        let u = basis.map(|basis| {
+                         let q = self.make_fitted_prior(basis).q;
+                         self.covmat_cholesky
+                             .l_dirty()
+                             .tr_solve_lower_triangular(&q)
+                             .expect("The covariance matrix is singular.")
+                     });
+        if let Some(u) = &u
+        {
+            cov_inv.gemm(-1., u, &u.transpose(), 1.);
+            alpha -= u * u.tr_mul(&self.training_outputs.as_vector());
+        }
         // Derivative of each parameter for its step.
         let mut scales: Vec<_> =
             parameters.iter()
@@ -104,7 +141,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             }
         }
 
-        let mut curvature = products.tr_mul(&self.covmat_cholesky.solve(&products)) / 2.;
+        let mut solved_products = self.covmat_cholesky.solve(&products);
+        if let Some(u) = &u
+        {
+            solved_products -= u * u.tr_mul(&products);
+        }
+        let mut curvature = products.tr_mul(&solved_products) / 2.;
 
         // The curvature gives the scale of the parameters that are not in log-scale.
         for (p, &parameter) in parameters.iter().enumerate()
@@ -145,7 +187,11 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
     /// Switches to new parameters, the last one is the noise, if they improve the likelihood.
     /// Returns the new likelihood or `None`, the model is then unchanged.
-    fn try_improve(&mut self, new_parameters: &[f64], likelihood: f64) -> Option<f64>
+    fn try_improve(&mut self,
+                   new_parameters: &[f64],
+                   basis: Option<&OrthonormalBasis>,
+                   likelihood: f64)
+                   -> Option<f64>
     {
         let previous_parameters = self.get_all_parameters();
         let previous_cholesky = self.covmat_cholesky.clone();
@@ -155,7 +201,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         self.kernel.set_parameters(&new_parameters[..noise_index]);
         self.noise = new_parameters[noise_index];
         let is_usable = self.retrain().is_ok() && (!was_valid || self.is_covariance_valid());
-        let new_likelihood = is_usable.then(|| self.likelihood()).filter(|&l| l > likelihood);
+        let new_likelihood = is_usable.then(|| self.fit_likelihood(basis)).filter(|&l| l > likelihood);
         if new_likelihood.is_none()
         {
             self.kernel.set_parameters(&previous_parameters[..noise_index]);
@@ -169,7 +215,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Returns the new likelihood.
     ///
     /// See [Fast methods for training Gaussian processes on large datasets](https://arxiv.org/pdf/1604.01250.pdf).
-    fn rescale_covariance(&mut self, likelihood: f64) -> f64
+    fn rescale_covariance(&mut self, basis: Option<&OrthonormalBasis>, likelihood: f64) -> f64
     {
         // A known noise must not be rescaled.
         if !self.kernel.is_scalable() || self.sample_noises.is_some()
@@ -177,8 +223,16 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             return likelihood;
         }
         // formula: transpose(output) * K^-1 * output / n
-        let outputs = self.training_outputs.as_vector();
-        let scale = self.solve_l(&outputs).norm_squared() / (outputs.nrows() as f64);
+        // The restricted likelihood ignores the directions of the basis.
+        let mut outputs = self.solve_l(&self.training_outputs.as_vector());
+        let mut nb_directions = outputs.nrows();
+        if let Some(basis) = basis
+        {
+            let q = self.make_fitted_prior(basis).q;
+            outputs -= &q * q.tr_mul(&outputs);
+            nb_directions -= q.ncols();
+        }
+        let scale = outputs.norm_squared() / (nb_directions as f64);
         if !scale.is_normal()
         {
             return likelihood;
@@ -190,7 +244,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         self.kernel.set_parameters(&previous_parameters);
         // The scale applies to the variance, the noise is a standard deviation.
         *new_parameters.last_mut().expect("The noise is a parameter.") *= scale.sqrt();
-        self.try_improve(&new_parameters, likelihood).unwrap_or(likelihood)
+        self.try_improve(&new_parameters, basis, likelihood).unwrap_or(likelihood)
     }
 
     /// Fits the parameters of the kernel and the noise.
@@ -219,7 +273,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let start: Vec<_> = self.kernel.get_parameters().iter().map(|p| p + 0.).collect();
         self.kernel.set_parameters(&start);
 
-        let mut likelihood = self.likelihood();
+        let basis = self.prior_basis();
+        let basis = basis.as_ref();
+        let mut likelihood = self.fit_likelihood(basis);
         let largest_variance =
             self.covmat_cholesky.l().row_iter().map(|row| row.norm_squared()).fold(0., f64::max);
         let default_noise = 0.1 * output_variance(&self.training_outputs.as_vector()).sqrt();
@@ -229,11 +285,11 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             let mut new_parameters = self.get_all_parameters();
             let noise_index = new_parameters.len() - 1;
             new_parameters[noise_index] = default_noise;
-            likelihood = self.try_improve(&new_parameters, likelihood).unwrap_or(likelihood);
+            likelihood = self.try_improve(&new_parameters, basis, likelihood).unwrap_or(likelihood);
         }
-        likelihood = self.rescale_covariance(likelihood);
+        likelihood = self.rescale_covariance(basis, likelihood);
         let mut parameters = self.get_all_parameters();
-        let (mut gradient, mut curvature, mut scales) = self.likelihood_derivatives(&parameters);
+        let (mut gradient, mut curvature, mut scales) = self.likelihood_derivatives(&parameters, basis);
 
         // Maximum change of a parameter, reduced after a failure and increased after a success.
         let mut max_step = 0.1;
@@ -274,11 +330,11 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                                        }
                                                    })
                                                    .collect();
-            if let Some(new_likelihood) = self.try_improve(&new_parameters, likelihood)
+            if let Some(new_likelihood) = self.try_improve(&new_parameters, basis, likelihood)
             {
                 likelihood = new_likelihood;
                 parameters = new_parameters;
-                (gradient, curvature, scales) = self.likelihood_derivatives(&parameters);
+                (gradient, curvature, scales) = self.likelihood_derivatives(&parameters, basis);
                 max_step = (max_step * 3.).min(1.);
             }
             else
@@ -287,5 +343,51 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests
+{
+    use super::*;
+    use crate::parameters::kernel::SquaredExp;
+    use crate::parameters::prior::LinearPrior;
+
+    #[test]
+    fn gradient_matches_finite_differences()
+    {
+        let inputs: Vec<_> = (0..25).map(|i| vec![(i as f64 * 0.7).sin(), (i as f64 * 1.3).cos()]).collect();
+        let outputs: Vec<_> = inputs.iter().map(|x| 1. + 2. * x[0] + (3. * x[1]).sin()).collect();
+        let sample_noises: Vec<_> = (0..25).map(|i| if i % 2 == 0 { 0.1 } else { 0.6 }).collect();
+        for is_prior_fitted in [false, true]
+        {
+            let mut gp =
+                GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(SquaredExp::new(0.8,
+                                                                                                     1.3))
+                                                                         .set_noise(0.3)
+                                                                         .set_sample_noises(&sample_noises)
+                                                                         .set_prior(LinearPrior::default(2))
+                                                                         .train();
+            gp.is_prior_fitted = is_prior_fitted;
+            let basis = gp.prior_basis();
+            assert_eq!(basis.is_some(), is_prior_fitted);
+            let parameters = gp.get_all_parameters();
+            let (gradient, _, _) = gp.likelihood_derivatives(&parameters, basis.as_ref());
+            for p in 0..parameters.len()
+            {
+                let mut likelihood_after = |step: f64| {
+                    let mut new_parameters = parameters.clone();
+                    new_parameters[p] *= step.exp();
+                    gp.kernel.set_parameters(&new_parameters[..2]);
+                    gp.noise = new_parameters[2];
+                    gp.retrain().unwrap();
+                    gp.fit_likelihood(basis.as_ref())
+                };
+                let expected = (likelihood_after(1e-4) - likelihood_after(-1e-4)) / 2e-4;
+                assert!((gradient[p] - expected).abs() < 1e-5 * (1. + expected.abs()),
+                        "parameter {p}: {} instead of {expected}",
+                        gradient[p]);
+            }
+        }
     }
 }

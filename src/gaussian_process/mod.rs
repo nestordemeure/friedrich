@@ -40,8 +40,8 @@
 //!
 //! Use the [`GaussianProcess::builder`] method to choose the kernel, the prior and the noise.
 
-use crate::algebra::{add_rows_cholesky_cov_matrix, is_constant, make_cholesky_cov_matrix, make_covariance_matrix,
-                 EMatrix, EVector};
+use crate::algebra::{add_rows_cholesky_cov_matrix, make_cholesky_cov_matrix, make_covariance_matrix, EMatrix,
+                 EVector};
 pub use crate::algebra::CholeskyError;
 use crate::conversion::Input;
 use crate::parameters::{kernel, kernel::Kernel, prior, prior::Prior};
@@ -57,6 +57,9 @@ mod builder;
 pub use builder::GaussianProcessBuilder;
 
 mod optimizer;
+
+mod fitted_prior;
+use fitted_prior::FittedPrior;
 
 #[cfg(feature = "friedrich_serde")]
 mod saved;
@@ -86,7 +89,12 @@ pub struct GaussianProcess<KernelType: Kernel, PriorType: Prior>
     covmat_cholesky: Cholesky<f64, Dyn>,
     /// Product of the inverse of the covariance matrix and of the outputs, stored to speed up the predictions.
     #[cfg_attr(feature = "friedrich_serde", serde(skip_serializing))]
-    weights: DVector<f64>
+    weights: DVector<f64>,
+    /// Was the prior fitted on the training data? Its uncertainty is then part of the predictions.
+    is_prior_fitted: bool,
+    /// Stored to speed up the predictions.
+    #[cfg_attr(feature = "friedrich_serde", serde(skip_serializing))]
+    fitted_prior: Option<FittedPrior>
 }
 
 /// Displays the parameters and the size of the training data, but not the data.
@@ -243,7 +251,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                              training_inputs,
                              training_outputs,
                              covmat_cholesky,
-                             weights })
+                             weights,
+                             is_prior_fitted: false,
+                             fitted_prior: None })
     }
 
     //----------------------------------------------------------------------------------------------
@@ -286,6 +296,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// gp.set_parameters(gp.prior().clone(), kernel, gp.noise());
     /// ```
     ///
+    /// A new prior is considered to be certain, while the predictions include the uncertainty of a fitted prior.
+    ///
     /// Panics if the Cholesky decomposition fails, see [`GaussianProcess::try_set_parameters`].
     pub fn set_parameters(&mut self, prior: PriorType, kernel: KernelType, noise: f64)
     {
@@ -306,8 +318,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                 noise);
         // The model is trained on the residual of the prior.
         let inputs = self.training_inputs.as_matrix();
-        let training_outputs =
-            self.training_outputs.as_vector() + self.prior.prior(&inputs) - prior.prior(&inputs);
+        let previous_prior_outputs = self.prior.prior(&inputs);
+        let prior_outputs = prior.prior(&inputs);
+        let is_same_prior = prior_outputs == previous_prior_outputs;
+        let training_outputs = self.training_outputs.as_vector() + previous_prior_outputs - prior_outputs;
         check_outputs(&training_outputs)?;
 
         let previous_kernel = std::mem::replace(&mut self.kernel, kernel);
@@ -321,6 +335,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         self.training_outputs.assign(&training_outputs);
         self.prior = prior;
+        self.is_prior_fitted &= is_same_prior;
         self.update_weights();
         Ok(())
     }
@@ -540,7 +555,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         T::from_dvector(&self.variances_from_kl(&inputs, &kl))
     }
 
-    /// Computes the diagonal of `cov(input,input) - transpose(kl) * kl`, which is never negative.
+    /// Computes the diagonal of `cov(input,input) - transpose(kl) * kl`, which is never negative, and adds the uncertainty of the prior.
     fn variances_from_kl(&self, inputs: &DMatrix<f64>, kl: &DMatrix<f64>) -> DVector<f64>
     {
         let variances = inputs.row_iter()
@@ -548,7 +563,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                               .map(|(row, col)| self.kernel.kernel(&row, &row) - col.norm_squared())
                               // Rounding errors can give a negative value, a NaN is kept.
                               .map(|variance| if variance < 0. { 0. } else { variance });
-        DVector::from_iterator(inputs.nrows(), variances)
+        let mut variances = DVector::from_iterator(inputs.nrows(), variances);
+        if let Some(deviations) = self.prior_deviations(inputs, kl)
+        {
+            for (variance, deviation) in variances.iter_mut().zip(deviations.column_iter())
+            {
+                *variance += deviation.norm_squared();
+            }
+        }
+        variances
     }
 
     /// Computes the mean `prior + cov(input,train) * weights`.
@@ -604,6 +627,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         // cov_inputs_inputs - (kl.transpose() * kl)
         cov_inputs_inputs.gemm_tr(-1f64, &kl, &kl, 1f64);
+        if let Some(deviations) = self.prior_deviations(&inputs, &kl)
+        {
+            cov_inputs_inputs.gemm_tr(1f64, &deviations, &deviations, 1f64);
+        }
         cov_inputs_inputs
     }
 
@@ -634,6 +661,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         // cov_inputs_inputs - (kl.transpose() * kl)
         let mut cov = make_covariance_matrix(&inputs, &inputs, &self.kernel);
+        if let Some(deviations) = self.prior_deviations(&inputs, &kl)
+        {
+            cov.gemm_tr(1f64, &deviations, &deviations, 1f64);
+        }
         let variances = cov.diagonal();
         cov.gemm_tr(-1f64, &kl, &kl, 1f64);
 
@@ -646,9 +677,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
     /// Fits the requested parameters and retrains the model.
     ///
-    /// The noise and the kernel parameters are fitted by maximizing the [likelihood](GaussianProcess::likelihood), which never decreases.
-    /// The prior is fitted before them, with its own method.
-    /// If the samples have different known noises, it is then improved with the covariance of the samples.
+    /// The noise and the kernel parameters are fitted by maximizing the [likelihood](GaussianProcess::likelihood).
+    /// If the prior is fitted, its error is taken into account by the fit (see [restricted likelihood](https://en.wikipedia.org/wiki/Restricted_maximum_likelihood)) and its uncertainty is included in the predictions.
+    ///
     /// The fit runs for a maximum of `max_iter` iterations and stops prematurely if the next one should improve the log-likelihood by less than `tolerance`
     /// or if it runs for more than `max_time`, which is checked between iterations.
     /// It also stops if it cannot find better parameters.
@@ -685,6 +716,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         if fit_prior
         {
+            self.is_prior_fitted = true;
             // Gets the original data back in order to update the prior.
             let training_outputs =
                 self.training_outputs.as_vector() + self.prior.prior(&self.training_inputs.as_matrix());
@@ -702,26 +734,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         result?;
         if fit_prior
         {
-            self.fit_prior_with_covariance()?;
+            self.refine_prior()?;
         }
-        Ok(())
-    }
-
-    /// Improves the prior with the covariance of the samples, if they have different known noises.
-    fn fit_prior_with_covariance(&mut self) -> Result<(), CholeskyError>
-    {
-        let has_different_noises = self.sample_noises.as_ref().is_some_and(|noises| !is_constant(noises));
-        if !has_different_noises
-        {
-            return Ok(());
-        }
-        let inputs = self.training_inputs.as_matrix();
-        let outputs = self.training_outputs.as_vector() + self.prior.prior(&inputs);
-        self.prior.fit_with_covariance(&inputs, &outputs, &self.covmat_cholesky);
-        let outputs = outputs - self.prior.prior(&inputs);
-        check_outputs(&outputs)?;
-        self.training_outputs.assign(&outputs);
-        self.update_weights();
         Ok(())
     }
 
@@ -729,6 +743,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     fn update_weights(&mut self)
     {
         self.weights = self.covmat_cholesky.solve(&self.training_outputs.as_vector());
+        self.fitted_prior = self.prior_basis().map(|basis| self.make_fitted_prior(&basis));
     }
 
     /// Recomputes the Cholesky decomposition from the current parameters.

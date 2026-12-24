@@ -1314,7 +1314,7 @@ fn refitted_prior_uses_the_noise_of_the_samples()
 }
 
 #[test]
-fn equal_sample_noises_do_not_change_the_prior()
+fn equal_sample_noises_are_equivalent_to_a_noise()
 {
     use friedrich::prior::{LinearPrior, Prior};
     let (inputs, outputs) = make_noisy_sine();
@@ -1322,10 +1322,89 @@ fn equal_sample_noises_do_not_change_the_prior()
         GaussianProcess::builder(inputs.clone(), outputs.clone()).set_prior(LinearPrior::default(1))
                                                                  .fit_prior()
     };
-    let expected = builder().train();
+    let expected = builder().set_noise(0.3).train();
     let gp = builder().set_sample_noises(&[0.3; 40]).train();
-    assert_eq!(gp.prior().weights, expected.prior().weights);
-    assert_eq!(gp.prior().intercept, expected.prior().intercept);
+    assert!((&gp.prior().weights - &expected.prior().weights).amax() < 1e-10);
+    assert!((gp.prior().intercept - expected.prior().intercept).abs() < 1e-10);
+}
+
+#[test]
+fn uncertainty_of_a_fitted_prior_is_in_the_predictions()
+{
+    use friedrich::kernel::{Constant, KernelArith, SquaredExp};
+    use friedrich::prior::ZeroPrior;
+    use nalgebra::DMatrix;
+    let (inputs, outputs) = make_noisy_sine();
+    let kernel = SquaredExp::new(0.8, 1.3);
+    let gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(kernel)
+                                                                      .set_noise(0.3)
+                                                                      .fit_prior()
+                                                                      .train();
+    // A fitted constant is equivalent to a random constant with a very large variance.
+    let equivalent = GaussianProcess::builder(inputs, outputs).set_kernel(KernelArith(kernel)
+                                                                          + KernelArith(Constant::new(1e6)))
+                                                              .set_noise(0.3)
+                                                              .set_prior(ZeroPrior {})
+                                                              .train();
+    let new_inputs = vec![vec![0.05], vec![1.], vec![50.], vec![51.]];
+    let (means, variances) = gp.predict_mean_variance(&new_inputs);
+    let (expected_means, expected_variances) = equivalent.predict_mean_variance(&new_inputs);
+    for i in 0..new_inputs.len()
+    {
+        assert!((means[i] - expected_means[i]).abs() < 1e-4, "{means:?} {expected_means:?}");
+        assert!((variances[i] - expected_variances[i]).abs() < 1e-4, "{variances:?} {expected_variances:?}");
+    }
+    let covariance = gp.predict_covariance(&new_inputs);
+    let difference: DMatrix<f64> = &covariance - equivalent.predict_covariance(&new_inputs);
+    assert!(difference.amax() < 1e-4, "{difference}");
+    assert_eq!(gp.predict_variance(&new_inputs), variances);
+
+    // Far from the data, the two outputs share the error on the prior.
+    assert!(variances[2] > 1.3 && covariance[(2, 3)] > 0.6 * 1.3 / 2.);
+    // It is kept if only the kernel changes, but a prior that is chosen by the user is certain.
+    let mut known = gp.clone();
+    known.set_parameters(gp.prior().clone(), *gp.kernel(), gp.noise());
+    assert_eq!(known.predict_variance(&new_inputs), variances);
+    known.set_parameters(friedrich::prior::ConstantPrior::new(0.5), *gp.kernel(), gp.noise());
+    assert!((known.predict_variance(&vec![50.]) - 1.3).abs() < 1e-9);
+}
+
+#[test]
+fn fitted_prior_does_not_bias_the_kernel()
+{
+    use friedrich::kernel::SquaredExp;
+    use friedrich::prior::{LinearPrior, Prior};
+    use nalgebra::{DMatrix, DVector};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    let (length, amplitude, noise) = (1.5, 1., 0.3);
+    let mut length_scales = vec![];
+    let mut amplitudes = vec![];
+    for seed in 0..60
+    {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let inputs = DMatrix::from_fn(60, 8, |_, _| rng.random_range(-1.0..1.0));
+        let covariance = DMatrix::from_fn(60, 60, |i, j| {
+            let distance: f64 = (inputs.row(i) - inputs.row(j)).norm_squared();
+            amplitude * (-distance / (2. * length * length)).exp() + if i == j { noise * noise } else { 0. }
+        });
+        let normal = DVector::from_fn(60, |_, _| {
+            // Box-Muller transform.
+            let (u, v): (f64, f64) = (rng.random_range(1e-12..1.0), rng.random_range(0.0..1.0));
+            (-2. * u.ln()).sqrt() * (2. * std::f64::consts::PI * v).cos()
+        });
+        let outputs = covariance.cholesky().unwrap().l() * normal + inputs.column(0) * 2.;
+        let gp = GaussianProcess::builder(inputs, outputs).set_prior(LinearPrior::default(8))
+                                                          .fit_prior()
+                                                          .fit_kernel()
+                                                          .train();
+        let kernel: &SquaredExp = gp.kernel();
+        length_scales.push(kernel.ls);
+        amplitudes.push(kernel.ampl);
+    }
+    length_scales.sort_by(f64::total_cmp);
+    amplitudes.sort_by(f64::total_cmp);
+    assert!((0.7..1.4).contains(&(length_scales[30] / length)), "length scale: {}", length_scales[30]);
+    assert!((0.6..1.7).contains(&(amplitudes[30] / amplitude)), "amplitude: {}", amplitudes[30]);
 }
 
 #[test]
@@ -1402,7 +1481,7 @@ fn predictions_are_updated_after_the_fit_of_the_prior()
 fn linear_prior_finds_exact_lines()
 {
     use friedrich::prior::{LinearPrior, Prior};
-    use nalgebra::{Cholesky, DMatrix, DVector};
+    use nalgebra::{DMatrix, DVector};
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     for (nb_samples, nb_columns) in [(1, 2), (2, 1), (3, 2), (3, 3), (3, 4), (5, 4), (30, 4), (30, 15)]
     {
@@ -1413,17 +1492,19 @@ fn linear_prior_finds_exact_lines()
             let inputs = DMatrix::from_fn(nb_samples, nb_columns, |_, _| random());
             let weights = DVector::from_fn(nb_columns, |_, _| random());
             let outputs = (&inputs * weights).add_scalar(3.);
-            let variances = DVector::from_fn(nb_samples, |i, _| if i % 2 == 0 { 1e-4 } else { 1. });
-            let covariance = Cholesky::new(DMatrix::from_diagonal(&variances)).unwrap();
-
             let mut prior = LinearPrior::default(nb_columns);
             prior.fit(&inputs, &outputs);
             let error = (prior.prior(&inputs) - &outputs).amax();
             assert!(error < 1e-10, "{nb_samples} samples, {nb_columns} columns, seed {seed}: {error}");
-            prior.fit_with_covariance(&inputs, &outputs, &covariance);
-            let error = (prior.prior(&inputs) - &outputs).amax();
+
+            let noises: Vec<_> = (0..nb_samples).map(|i| if i % 2 == 0 { 1e-2 } else { 1. }).collect();
+            let gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_sample_noises(&noises)
+                                                                              .set_prior(prior)
+                                                                              .fit_prior()
+                                                                              .train();
+            let error = (gp.prior().prior(&inputs) - &outputs).amax();
             assert!(error < 1e-10,
-                    "{nb_samples} samples, {nb_columns} columns, seed {seed}: {error} with covariance");
+                    "{nb_samples} samples, {nb_columns} columns, seed {seed}: {error} in a model");
         }
     }
 }

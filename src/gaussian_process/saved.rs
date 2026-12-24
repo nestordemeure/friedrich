@@ -1,7 +1,7 @@
 //! Validation of the models that are loaded from a file.
 
 use super::GaussianProcess;
-use crate::algebra::serialization::{deserialize_cholesky, deserialize_sample_noises};
+use crate::algebra::serialization::{deserialize_cholesky, deserialize_last_flag, deserialize_sample_noises};
 use crate::algebra::{EMatrix, EVector};
 use crate::parameters::{kernel::Kernel, prior::Prior};
 use nalgebra::{Cholesky, DVector, Dyn};
@@ -18,7 +18,9 @@ pub struct SavedGaussianProcess<KernelType, PriorType>
     training_inputs: EMatrix,
     training_outputs: EVector,
     #[serde(deserialize_with = "deserialize_cholesky")]
-    covmat_cholesky: Cholesky<f64, Dyn>
+    covmat_cholesky: Cholesky<f64, Dyn>,
+    #[serde(default, deserialize_with = "deserialize_last_flag")]
+    is_prior_fitted: bool
 }
 
 impl<KernelType: Kernel, PriorType: Prior> TryFrom<SavedGaussianProcess<KernelType, PriorType>>
@@ -50,14 +52,18 @@ impl<KernelType: Kernel, PriorType: Prior> TryFrom<SavedGaussianProcess<KernelTy
             return Err("the training data and the noise of the samples have different sizes");
         }
 
-        let weights = saved.covmat_cholesky.solve(&training_outputs);
-        Ok(GaussianProcess { prior: saved.prior,
-                             kernel: saved.kernel,
-                             noise: saved.noise,
-                             sample_noises: saved.sample_noises,
-                             training_inputs: saved.training_inputs,
-                             training_outputs: saved.training_outputs,
-                             covmat_cholesky: saved.covmat_cholesky,
-                             weights })
+        let mut gp = GaussianProcess { prior: saved.prior,
+                                       kernel: saved.kernel,
+                                       noise: saved.noise,
+                                       sample_noises: saved.sample_noises,
+                                       training_inputs: saved.training_inputs,
+                                       training_outputs: saved.training_outputs,
+                                       covmat_cholesky: saved.covmat_cholesky,
+                                       weights: DVector::zeros(0),
+                                       is_prior_fitted: saved.is_prior_fitted,
+                                       fitted_prior: None };
+        // Computes the values that are not in the file.
+        gp.update_weights();
+        Ok(gp)
     }
 }

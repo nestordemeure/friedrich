@@ -140,8 +140,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     /// ```
     ///
     /// These values are not modified by the fit.
-    /// If they are different, the fit of the prior gives more weight to the most precise samples.
-    /// It relies on the kernel, thus fit it too unless you know its parameters.
+    /// The precise samples have more influence on the predictions and on the fit.
     ///
     /// Avoid a noise that is computed from the measured value of its own sample, such as 10% of the output:
     /// the outputs that are too low by chance then look more precise, which biases the model towards low values.
@@ -193,6 +192,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
 
     /// Asks for the prior to be fitted on the training data.
     /// The fitting will be done when the `train` method is called.
+    ///
+    /// The uncertainty of the fitted prior is included in the predictions.
+    /// The fit relies on the kernel, thus use [`GaussianProcessBuilder::fit_kernel`] too unless you know its parameters.
     pub fn fit_prior(self) -> Self
     {
         GaussianProcessBuilder { should_fit_prior: true, ..self }
@@ -251,11 +253,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
                                                          self.training_inputs,
                                                          self.training_outputs)?;
 
+        gp.is_prior_fitted = self.should_fit_prior;
         // Fits the kernel, if requested, on the training data. The prior is already fitted.
         gp.try_fit_parameters(false, self.should_fit_kernel, self.max_iter, self.tolerance, self.max_time)?;
         if self.should_fit_prior
         {
-            gp.fit_prior_with_covariance()?;
+            gp.refine_prior()?;
         }
 
         Ok(gp)

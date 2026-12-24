@@ -23,8 +23,8 @@
 //!
 //! User-defined priors should implement the [`Prior`] trait.
 
-use crate::algebra::{is_constant, SMatrix, SVector};
-use nalgebra::{storage::Storage, Cholesky, DMatrix, DVector, Dyn, U1};
+use crate::algebra::{OrthonormalBasis, SMatrix, SVector};
+use nalgebra::{storage::Storage, DMatrix, DVector, Dyn, U1};
 
 //---------------------------------------------------------------------------------------
 // TRAIT
@@ -47,19 +47,15 @@ pub trait Prior
     {
     }
 
-    /// Optional, fits the prior with the covariance matrix of the training outputs, given by its Cholesky decomposition.
-    /// It is called after `fit` and the fit of the kernel, if the samples have different known noises.
+    /// Optional, implement it if `fit` finds the best weights for a sum of functions (such as `a + b*x + c*x²`).
+    /// Returns the value of each function (`1`, `x` and `x²`), one per column, for each input, one per row.
     ///
-    /// The covariance contains the kernel and the noise of each sample.
-    /// The best prior maximizes the likelihood, it minimizes `transpose(error) * covariance^-1 * error` where `error` is the difference between the outputs and the prior.
-    /// This is known as [generalized least squares](https://en.wikipedia.org/wiki/Generalized_least_squares).
+    /// The model then uses it to improve the fit and to include the uncertainty of the prior in the predictions.
     ///
-    /// The default implementation does nothing, which keeps the result of `fit`.
-    fn fit_with_covariance<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                                          _training_inputs: &SMatrix<SM>,
-                                                                                          _training_outputs: &SVector<SV>,
-                                                                                          _covariance: &Cholesky<f64, Dyn>)
+    /// If the outputs are exactly such a sum, `fit` must find it, which is the case of a least squares fit.
+    fn functions<S: Storage<f64, Dyn, Dyn>>(&self, _inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
     {
+        None
     }
 }
 
@@ -129,16 +125,9 @@ impl Prior for ConstantPrior
         self.c = training_outputs.mean();
     }
 
-    /// Sets the prior to the mean of the training outputs, weighted by the inverse of their covariance.
-    fn fit_with_covariance<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                                  _training_inputs: &SMatrix<SM>,
-                                                                                  training_outputs: &SVector<SV>,
-                                                                                  covariance: &Cholesky<f64,
-                                                                                            Dyn>)
+    fn functions<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
     {
-        // formula: transpose(1) * K^-1 * output / transpose(1) * K^-1 * 1
-        let weights = covariance.solve(&DVector::from_element(training_outputs.nrows(), 1.));
-        self.c = weights.dot(training_outputs) / weights.sum();
+        Some(DMatrix::from_element(inputs.nrows(), 1, 1.))
     }
 }
 
@@ -168,105 +157,6 @@ impl LinearPrior
     }
 }
 
-/// The directions in which some inputs vary.
-struct Directions
-{
-    /// One direction per column, they are orthogonal and have a norm of one.
-    basis: DMatrix<f64>,
-    /// Converts the coefficients of the directions to the weights of the inputs.
-    to_weights: DMatrix<f64>,
-    /// The mean of each input.
-    means: DVector<f64>
-}
-
-impl Directions
-{
-    /// Uses a singular value decomposition: inputs - means = basis * singular values * transpose(v)
-    fn new<S: Storage<f64, Dyn, Dyn>>(inputs: &SMatrix<S>) -> Self
-    {
-        // Centers and scales the inputs, otherwise a slope can be lost in the rounding errors of large inputs.
-        let mut values = inputs.clone_owned();
-        let (nb_samples, nb_columns) = values.shape();
-        let means = DVector::from_iterator(nb_columns, values.column_iter().map(|column| column.mean()));
-        let mut scales = DVector::zeros(nb_columns);
-        // Ratio between singular values under which a direction only contains rounding errors.
-        let mut tolerance = 1e-12f64;
-        for (i, mut column) in values.column_iter_mut().enumerate()
-        {
-            let is_constant = is_constant(&column);
-            let rounding_error = f64::EPSILON * column.amax() * (nb_samples as f64).sqrt();
-            column.add_scalar_mut(-means[i]);
-            // A constant column has no influence, only its rounding errors are left.
-            scales[i] = if is_constant { 0. } else { 1. / column.norm() };
-            column.scale_mut(scales[i]);
-            tolerance = tolerance.max(rounding_error * scales[i]);
-        }
-
-        let v = orthogonalize_columns(&mut values);
-        let singular_values: Vec<_> = values.column_iter().map(|column| column.norm()).collect();
-        let largest = singular_values.iter().copied().fold(0., f64::max);
-        let mut order: Vec<_> =
-            (0..nb_columns).filter(|&i| singular_values[i] > tolerance * largest).collect();
-        // There is one direction less than the number of samples, as the inputs are centered.
-        order.sort_by(|&i, &j| singular_values[j].total_cmp(&singular_values[i]));
-        order.truncate(nb_samples.saturating_sub(1));
-
-        let basis = DMatrix::from_fn(nb_samples, order.len(), |row, i| {
-            values[(row, order[i])] / singular_values[order[i]]
-        });
-        let to_weights = DMatrix::from_fn(nb_columns, order.len(), |row, i| {
-            scales[row] * v[(row, order[i])] / singular_values[order[i]]
-        });
-        Directions { basis, to_weights, means }
-    }
-}
-
-/// Multiplies a matrix by a rotation `v` that makes its columns orthogonal, returns `v`.
-///
-/// This is the [one-sided Jacobi algorithm](https://en.wikipedia.org/wiki/Singular_value_decomposition#One-sided_Jacobi_algorithm).
-/// We do not use the decomposition of nalgebra, as it can be wrong for small matrices.
-fn orthogonalize_columns(matrix: &mut DMatrix<f64>) -> DMatrix<f64>
-{
-    let nb_columns = matrix.ncols();
-    let mut v = DMatrix::identity(nb_columns, nb_columns);
-    // It usually converges in less than ten iterations.
-    for _ in 0..50
-    {
-        let mut is_orthogonal = true;
-        for i in 0..nb_columns
-        {
-            for j in (i + 1)..nb_columns
-            {
-                let (norm_i, norm_j) = (matrix.column(i).norm_squared(), matrix.column(j).norm_squared());
-                let product = matrix.column(i).dot(&matrix.column(j));
-                if product.abs() <= f64::EPSILON * (norm_i * norm_j).sqrt()
-                {
-                    continue;
-                }
-                is_orthogonal = false;
-                let zeta = (norm_j - norm_i) / (2. * product);
-                let tangent = zeta.signum() / (zeta.abs() + zeta.hypot(1.));
-                let cosine = 1. / tangent.hypot(1.);
-                let sine = cosine * tangent;
-                for m in [&mut *matrix, &mut v]
-                {
-                    for row in 0..m.nrows()
-                    {
-                        let (a, b) = (m[(row, i)], m[(row, j)]);
-                        m[(row, i)] = cosine * a - sine * b;
-                        m[(row, j)] = sine * a + cosine * b;
-                    }
-                }
-            }
-        }
-        if is_orthogonal
-        {
-            break;
-        }
-    }
-    v
-}
-
 impl Prior for LinearPrior
 {
     fn default(input_dimension: usize) -> Self
@@ -286,38 +176,17 @@ impl Prior for LinearPrior
                                                                           training_inputs: &SMatrix<SM>,
                                                                           training_outputs: &SVector<SV>)
     {
-        let Directions { basis, to_weights, means } = Directions::new(training_inputs);
-        let mean_output = training_outputs.mean();
-        // The directions are orthogonal, thus their coefficients are independent.
-        self.weights = to_weights * basis.tr_mul(&training_outputs.add_scalar(-mean_output));
-        self.intercept = mean_output - self.weights.dot(&means);
+        let functions = training_inputs.clone_owned().insert_column(0, 1.);
+        let OrthonormalBasis { vectors, transformation } = OrthonormalBasis::new(&functions);
+        let mean = training_outputs.mean();
+        // The vectors are orthogonal, thus their coefficients are independent.
+        let weights = transformation * vectors.tr_mul(&training_outputs.add_scalar(-mean));
+        self.intercept = mean + weights[0];
+        self.weights = weights.remove_row(0);
     }
 
-    /// Performs a generalized linear fit to set the value of the prior.
-    fn fit_with_covariance<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                                          training_inputs: &SMatrix<SM>,
-                                                                                          training_outputs: &SVector<SV>,
-                                                                                          covariance: &Cholesky<f64, Dyn>)
+    fn functions<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> Option<DMatrix<f64>>
     {
-        // The directions must be found before the multiplication by the covariance, which increases the rounding errors.
-        let Directions { basis, to_weights, means } = Directions::new(training_inputs);
-        // The first column is the constant term.
-        let constant = 1. / (basis.nrows() as f64).sqrt();
-        let basis = basis.insert_column(0, constant);
-
-        // The errors are independent, with the same variance, once multiplied by l^-1 where covariance = l * transpose(l)
-        let l = covariance.l_dirty();
-        let singular = "The covariance matrix is singular.";
-        let qr = l.solve_lower_triangular(&basis).expect(singular).qr();
-        let outputs = l.solve_lower_triangular(training_outputs).expect(singular);
-        let Some(coefficients) = qr.r().solve_upper_triangular(&qr.q().tr_mul(&outputs))
-        else
-        {
-            // The inputs are not finite, the model will report an error.
-            self.intercept = f64::NAN;
-            return;
-        };
-        self.weights = to_weights * coefficients.rows(1, coefficients.nrows() - 1);
-        self.intercept = coefficients[0] * constant - self.weights.dot(&means);
+        Some(inputs.clone_owned().insert_column(0, 1.))
     }
 }

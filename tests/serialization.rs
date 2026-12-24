@@ -111,6 +111,31 @@ fn sample_noises_are_saved()
 }
 
 #[test]
+fn uncertainty_of_the_prior_is_saved()
+{
+    let mut gp = make_model(Gaussian::default());
+    let point = vec![20.0];
+    let known: f64 = gp.predict_variance(&point);
+    gp.fit_parameters(true, false, 10, 0.05, chrono::Duration::seconds(60));
+    let expected: f64 = gp.predict_variance(&point);
+    assert!(expected > 1.1 * known);
+
+    let json = serde_json::to_value(&gp).unwrap();
+    let binary = postcard::to_stdvec(&gp).unwrap();
+    let load = |json| serde_json::from_value::<Model<Gaussian>>(json).unwrap();
+    assert!((load(json.clone()).predict_variance(&point) - expected).abs() < 1e-9);
+    let loaded: Model<Gaussian> = postcard::from_bytes(&binary).unwrap();
+    assert!((loaded.predict_variance(&point) - expected).abs() < 1e-9);
+
+    // The files of version 0.7 do not have the last field.
+    let mut json = json;
+    json.as_object_mut().unwrap().remove("is_prior_fitted").unwrap();
+    assert!((load(json).predict_variance(&point) - known).abs() < 1e-9);
+    let loaded: Model<Gaussian> = postcard::from_bytes(&binary[..binary.len() - 1]).unwrap();
+    assert!((loaded.predict_variance(&point) - known).abs() < 1e-9);
+}
+
+#[test]
 fn ignores_the_cholesky_epsilon_of_version_0_6()
 {
     let json = include_str!("data/model_0_6.json").replace("\"cholesky_epsilon\":null",
