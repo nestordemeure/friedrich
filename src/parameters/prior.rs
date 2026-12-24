@@ -48,19 +48,18 @@ pub trait Prior
     {
     }
 
-    /// Optional, same as `fit` with a weight for each sample.
-    /// It is used if the samples have a known noise, the most precise ones then have the largest weights.
+    /// Optional, fits the prior with a weight for each sample.
+    /// It is called after `fit` if the samples have different noises, the most precise ones have the largest weights.
     ///
-    /// The weights are positive, only their ratios have a meaning.
+    /// The weights are strictly positive, only their ratios have a meaning.
     /// This function is called several times, as the weights also depend on the errors of the prior.
     ///
-    /// The default implementation ignores the weights.
+    /// The default implementation does nothing, which keeps the result of `fit`.
     fn fit_weighted<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                                   training_inputs: &SMatrix<SM>,
-                                                                                   training_outputs: &SVector<SV>,
+                                                                                   _training_inputs: &SMatrix<SM>,
+                                                                                   _training_outputs: &SVector<SV>,
                                                                                    _weights: &[f64])
     {
-        self.fit(training_inputs, training_outputs)
     }
 }
 
@@ -68,9 +67,11 @@ pub trait Prior
 // FIT
 
 /// Fits a prior, takes the noise of the samples into account if it is known.
+/// `noise` is the noise that is common to all the samples.
 pub(crate) fn fit_prior<P: Prior, SM: Storage<f64, Dyn, Dyn> + Clone>(prior: &mut P,
                                                                       training_inputs: &SMatrix<SM>,
                                                                       training_outputs: &DVector<f64>,
+                                                                      noise: f64,
                                                                       sample_noises: Option<&DVector<f64>>)
 {
     prior.fit(training_inputs, training_outputs);
@@ -80,42 +81,45 @@ pub(crate) fn fit_prior<P: Prior, SM: Storage<f64, Dyn, Dyn> + Clone>(prior: &mu
         // All the samples have the same weight.
         return;
     };
+    let noise_variances = sample_noises.map(|sample_noise| noise * noise + sample_noise * sample_noise);
 
     // The error of the prior on a sample is the sum of its noise and of the signal, which is modelled by the kernel.
-    // The variance of the signal depends on the prior, and the prior depends on this variance.
-    let noise_variances = sample_noises.map(|noise| noise * noise);
-    let mut previous_variance = f64::INFINITY;
-    for _ in 0..10
+    // We start with the errors of the median, which overestimate the signal and thus give similar weights.
+    // More fits would let the prior go through the most precise samples and ignore the others.
+    let mut errors = training_outputs.add_scalar(-median(training_outputs));
+    for _ in 0..NB_WEIGHTED_FITS
     {
-        let errors = (training_outputs - prior.prior(training_inputs)).map(|error| error * error);
-        let largest_error = errors.max();
-        if !(largest_error > 0. && errors.iter().all(|error| error.is_finite()))
+        if !errors.iter().all(|error| error.is_finite())
         {
             return;
         }
-        let variance = signal_variance(&errors, &noise_variances, largest_error);
-        if (variance - previous_variance).abs() <= 1e-3 * variance
-        {
-            return;
-        }
-        previous_variance = variance;
-
+        let variance = signal_variance(&errors, &noise_variances);
         let smallest = variance + noise_variances.min();
-        let weights = noise_variances.map(|noise_variance| smallest / (variance + noise_variance));
+        // The minimum keeps the influence of a sample above the rounding errors.
+        let weights =
+            noise_variances.map(|noise_variance| (smallest / (variance + noise_variance)).max(MIN_WEIGHT));
         prior.fit_weighted(training_inputs, training_outputs, weights.as_slice());
+        errors = training_outputs - prior.prior(training_inputs);
     }
 }
 
-/// Estimates the variance of the signal such that the squared errors have the expected size:
-/// the mean of `error / (variance + noise_variance)` is one.
-fn signal_variance(errors: &DVector<f64>, noise_variances: &DVector<f64>, largest_error: f64) -> f64
+/// Number of times that a prior is fitted with weights.
+const NB_WEIGHTED_FITS: usize = 2;
+
+/// Smallest weight of a sample, the largest weight is one.
+const MIN_WEIGHT: f64 = 1e-14;
+
+/// Estimates the variance of the signal such that the errors have the expected size:
+/// the mean of `error² / (variance + noise_variance)` is one.
+fn signal_variance(errors: &DVector<f64>, noise_variances: &DVector<f64>) -> f64
 {
     // The mean decreases with the variance and is at most one for the largest error.
-    let (mut low, mut high) = (1e-12 * largest_error, largest_error);
-    for _ in 0..50
+    let (mut low, mut high) = (f64::MIN_POSITIVE, errors.amax().powi(2).clamp(f64::MIN_POSITIVE, f64::MAX));
+    for _ in 0..60
     {
-        let middle = (low * high).sqrt();
-        let mean = errors.zip_map(noise_variances, |error, noise| error / (middle + noise)).mean();
+        let middle = low.sqrt() * high.sqrt();
+        let mean =
+            errors.zip_map(noise_variances, |error, noise| (error / (middle + noise).sqrt()).powi(2)).mean();
         if mean > 1.
         {
             low = middle;
@@ -126,6 +130,14 @@ fn signal_variance(errors: &DVector<f64>, noise_variances: &DVector<f64>, larges
         }
     }
     high
+}
+
+/// Computes the median of some values.
+fn median(values: &DVector<f64>) -> f64
+{
+    let mut values = values.as_slice().to_vec();
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
 }
 
 /// Computes a weighted mean.

@@ -690,6 +690,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             prior::fit_prior(&mut self.prior,
                              &self.training_inputs.as_matrix(),
                              &training_outputs,
+                             self.noise,
                              self.sample_noises.as_ref());
             let training_outputs = training_outputs - self.prior.prior(&self.training_inputs.as_matrix());
             check_outputs(&training_outputs)?;

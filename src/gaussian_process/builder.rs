@@ -214,6 +214,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
             fit_prior(&mut self.prior,
                       &self.training_inputs,
                       &self.training_outputs,
+                      self.noise.unwrap_or(0.),
                       self.sample_noises.as_ref());
         }
         // The kernel and the noise model what is left by the prior, unless it only contains rounding errors.

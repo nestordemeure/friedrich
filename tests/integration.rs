@@ -1269,12 +1269,12 @@ fn prior_gives_more_weight_to_the_precise_samples()
                                                                   .set_prior(LinearPrior::default(1))
                                                                   .fit_prior()
                                                                   .train();
-    assert!((gp.prior().weights[0] - 2.).abs() < 0.05, "{:?}", gp.prior());
+    assert!((gp.prior().weights[0] - 2.).abs() < 0.1, "{:?}", gp.prior());
     assert!((gp.prior().intercept + 1.).abs() < 0.05, "{:?}", gp.prior());
     // The weights are also used by a refit.
     gp.add_noisy_samples(&vec![vec![4.], vec![4.1]], &vec![40., 7.2], &[20., 0.05]);
     gp.fit_parameters(true, false, 100, 0.01, chrono::Duration::seconds(60));
-    assert!((gp.prior().weights[0] - 2.).abs() < 0.05, "{:?}", gp.prior());
+    assert!((gp.prior().weights[0] - 2.).abs() < 0.1, "{:?}", gp.prior());
 
     let outputs: Vec<_> = (0..40).map(|i| 3. + error(i)).collect();
     let gp = GaussianProcess::builder(inputs.clone(), outputs).set_sample_noises(&noises).fit_prior().train();
@@ -1292,4 +1292,119 @@ fn prior_uses_all_the_samples_if_their_noise_is_small()
     let mean = outputs.iter().sum::<f64>() / 40.;
     let gp = GaussianProcess::builder(inputs, outputs).set_sample_noises(&noises).fit_prior().train();
     assert!((gp.prior().c - mean).abs() < 1e-3, "{} instead of {mean}", gp.prior().c);
+}
+
+#[test]
+fn prior_takes_the_common_noise_into_account()
+{
+    let inputs: Vec<_> = (0..10).map(|i| vec![i as f64]).collect();
+    let outputs = vec![4.0, 3.1, 2.8, 3.3, 2.7, 3.2, 2.9, 3.4, 2.6, 3.0];
+    let mut noises = vec![1.; 10];
+    noises[0] = 0.;
+    let gp = GaussianProcess::builder(inputs, outputs).set_noise(0.5)
+                                                      .set_sample_noises(&noises)
+                                                      .fit_prior()
+                                                      .train();
+    // The first sample is five times more precise than the others, but it is not exact.
+    assert!((3.1..3.5).contains(&gp.prior().c), "{:?}", gp.prior());
+}
+
+#[test]
+fn weighted_prior_supports_extreme_values()
+{
+    use friedrich::prior::{LinearPrior, Prior};
+    let inputs: Vec<_> = (0..40).map(|i| vec![0.1 * i as f64, if i == 39 { 0.7 } else { 0.1 }]).collect();
+    let noise = |i: usize| if i.is_multiple_of(2) { 0.05 } else { 10. };
+    let output = |i: usize| 0.2 * i as f64 + noise(i) * (i as f64 * 7.3).sin();
+    let fit = |scale: f64, disabled_output: f64, disabled_noise: f64| {
+        let mut outputs: Vec<_> = (0..40).map(|i| scale * output(i)).collect();
+        let mut noises: Vec<_> = (0..40).map(|i| scale * noise(i)).collect();
+        // The last sample is disabled by a large noise.
+        outputs[39] = scale * disabled_output;
+        noises[39] = scale * disabled_noise;
+        let gp = GaussianProcess::builder(inputs.clone(), outputs).set_sample_noises(&noises)
+                                                                  .set_prior(LinearPrior::default(2))
+                                                                  .fit_prior()
+                                                                  .train();
+        (gp.prior().weights[0] / scale, gp.prior().weights[1] / scale)
+    };
+    for (scale, disabled_output, disabled_noise) in [(1., 0., 1e12),
+                                                     (1., 1e6, 1e12),
+                                                     (1., 1e9, 1e12),
+                                                     (1., 5., 1e100),
+                                                     (1e-70, 0., 1e12),
+                                                     (1e70, 0., 1e12)]
+    {
+        let (slope, other) = fit(scale, disabled_output, disabled_noise);
+        assert!((slope - 2.).abs() < 0.1, "{scale} {disabled_output} {disabled_noise}: {slope}");
+        assert!(other.is_finite() && other.abs() < 1e11,
+                "{scale} {disabled_output} {disabled_noise}: {other}");
+    }
+}
+
+#[test]
+fn equal_sample_noises_do_not_change_the_prior()
+{
+    use friedrich::prior::{LinearPrior, Prior};
+    let (inputs, outputs) = make_noisy_sine();
+    let builder = || {
+        GaussianProcess::builder(inputs.clone(), outputs.clone()).set_prior(LinearPrior::default(1))
+                                                                 .fit_prior()
+    };
+    let expected = builder().train();
+    let gp = builder().set_sample_noises(&[0.3; 40]).train();
+    assert_eq!(gp.prior().weights, expected.prior().weights);
+    assert_eq!(gp.prior().intercept, expected.prior().intercept);
+}
+
+#[test]
+fn custom_prior_without_weights_is_fitted_one_time()
+{
+    use friedrich::prior::Prior;
+    use nalgebra::DVector;
+    struct CountingPrior(f64);
+    impl Prior for CountingPrior
+    {
+        fn default(_input_dimension: usize) -> Self
+        {
+            CountingPrior(0.)
+        }
+
+        fn prior<S: Storage<f64, Dyn, Dyn>>(&self, input: &friedrich::SMatrix<S>) -> DVector<f64>
+        {
+            DVector::zeros(input.nrows())
+        }
+
+        fn fit<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                              _inputs: &friedrich::SMatrix<SM>,
+                                                                              _outputs: &friedrich::SVector<SV>)
+        {
+            self.0 += 1.;
+        }
+    }
+    let gp = GaussianProcess::builder(vec![vec![0.], vec![1.]], vec![1., 2.]).set_sample_noises(&[0.1, 1.])
+                                                                             .set_prior(CountingPrior(0.))
+                                                                             .fit_prior()
+                                                                             .train();
+    assert_eq!(gp.prior().0, 1.);
+}
+
+#[test]
+fn weighted_prior_uses_the_noisy_samples_if_there_are_few_exact_ones()
+{
+    use friedrich::prior::{LinearPrior, Prior};
+    // Three exact samples are not enough to find four parameters.
+    let inputs: Vec<_> =
+        (0..20).map(|i| (1..4).map(|j| ((i * i * j + 3 * i) % 11) as f64 / 5.).collect()).collect();
+    let outputs: Vec<_> = inputs.iter().map(|x: &Vec<f64>| 1. + 2. * x[0] - 3. * x[1] + x[2]).collect();
+    let noises: Vec<_> = (0..20).map(|i| if i < 3 { 0. } else { 0.5 }).collect();
+    let gp = GaussianProcess::builder(inputs, outputs).set_sample_noises(&noises)
+                                                      .set_noise(0.1)
+                                                      .set_prior(LinearPrior::default(3))
+                                                      .fit_prior()
+                                                      .train();
+    for (weight, expected) in gp.prior().weights.iter().zip([2., -3., 1.])
+    {
+        assert!((weight - expected).abs() < 1e-6, "{:?}", gp.prior());
+    }
 }
