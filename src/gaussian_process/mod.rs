@@ -41,7 +41,7 @@
 //! Use the [`GaussianProcess::builder`] method to choose the kernel, the prior and the noise.
 
 use accurate::dot::{traits::DotAccumulator, Dot2};
-use crate::algebra::{add_rows_cholesky_cov_matrix, compensated_dot, make_cholesky_cov_matrix,
+use crate::algebra::{add_rows_cholesky_cov_matrix, subtract_product, compensated_dot, make_cholesky_cov_matrix,
                  make_covariance_matrix, EMatrix, EVector};
 pub use crate::algebra::CholeskyError;
 use crate::conversion::Input;
@@ -684,7 +684,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let kl = self.solve_l(&cov_train_inputs);
 
         // cov_inputs_inputs - (kl.transpose() * kl)
-        cov_inputs_inputs.gemm_tr(-1f64, &kl, &kl, 1f64);
+        subtract_product(&mut cov_inputs_inputs, &kl);
         if let Some(deviations) = self.prior_deviations(&inputs, &kl)
         {
             cov_inputs_inputs.gemm_tr(1f64, &deviations, &deviations, 1f64);
@@ -724,7 +724,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             cov.gemm_tr(1f64, &deviations, &deviations, 1f64);
         }
         let variances = cov.diagonal();
-        cov.gemm_tr(-1f64, &kl, &kl, 1f64);
+        subtract_product(&mut cov, &kl);
 
         let mean = self.mean_from_covariance(&inputs, &cov_train_inputs);
         MultivariateNormal::with_variances(mean, cov, &variances)

@@ -2038,7 +2038,7 @@ fn predictions_of_a_large_model_do_not_depend_on_the_order_of_the_samples()
                                            (x, y)
                                        })
                                        .collect();
-    let mut predict = || {
+    let mut train = || {
         samples.reverse();
         let (inputs, outputs): (Vec<_>, Vec<_>) = samples.iter().cloned().unzip();
         GaussianProcess::builder(inputs, outputs).set_kernel(SquaredExp::new(200., 9e8))
@@ -2046,16 +2046,19 @@ fn predictions_of_a_large_model_do_not_depend_on_the_order_of_the_samples()
                                                  .set_prior(LinearPrior::default(2))
                                                  .fit_prior()
                                                  .train()
-                                                 .predict_mean_variance(&tests)
     };
-    let (means, variances) = predict();
-    let (new_means, new_variances) = predict();
+    let gp = train();
+    let (means, variances) = gp.predict_mean_variance(&tests);
+    let (new_means, new_variances) = train().predict_mean_variance(&tests);
+    let covariance = gp.predict_covariance(&tests);
     for i in 0..tests.len()
     {
         let change = (means[i] - new_means[i]).abs() / variances[i].sqrt();
         assert!(change < 0.015, "changed by {change} standard deviations");
         let ratio = new_variances[i] / variances[i];
         assert!((ratio - 1.).abs() < 0.03, "variance multiplied by {ratio}");
+        let ratio = covariance[(i, i)] / variances[i];
+        assert!((ratio - 1.).abs() < 0.03, "diagonal of the covariance multiplied by {ratio}");
     }
 }
 

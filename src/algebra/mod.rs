@@ -75,6 +75,29 @@ pub fn compensated_dot<S1: Storage<f64, Dyn, U1>, S2: Storage<f64, Dyn, U1>>(val
     if result.is_finite() { result } else { value + x.dot(y) }
 }
 
+/// Computes `matrix - transpose(factor) * factor`, where `factor` is `l^-1 * cov(train,input)`.
+///
+/// The first rows of the factor contain the largest values, which cancel out with the matrix.
+/// They are subtracted a few at a time, as the rounding errors of a single product would be proportional to these values.
+pub fn subtract_product(matrix: &mut DMatrix<f64>, factor: &DMatrix<f64>)
+{
+    let nb_rows = factor.nrows();
+    let mut start = 0;
+    while start < nb_rows
+    {
+        let step = match start
+        {
+            0..32 => 1,
+            32..128 => 8,
+            _ => 256
+        };
+        let rows = factor.rows(start, step.min(nb_rows - start));
+        // `gemm_tr` is slower than a product for large matrices.
+        matrix.gemm(-1., &rows.transpose(), &rows, 1.);
+        start += step;
+    }
+}
+
 /// Returns true if all the values are identical, up to rounding errors.
 pub fn is_constant<S: Storage<f64, Dyn, U1>>(values: &SVector<S>) -> bool
 {
@@ -285,7 +308,7 @@ pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(choles
         covariance[(i, i)] += noise_variance(nb_old + i);
     }
     let variances = covariance.diagonal();
-    covariance.gemm_tr(-1., &x, &x, 1.);
+    subtract_product(&mut covariance, &x);
     let l_new = covariance.cholesky().filter(|c| is_well_conditioned(c, &variances, nb_inputs))?;
 
     let mut l = DMatrix::<f64>::zeros(nb_inputs, nb_inputs);
@@ -310,6 +333,19 @@ mod tests
         assert_eq!(compensated_dot(0.5, &x, &y), 2.5);
         let large = DVector::from_vec(vec![1e305, 1e305]);
         assert_eq!(compensated_dot(0., &large, &DVector::from_vec(vec![1., 2.])), 3e305);
+    }
+
+    #[test]
+    fn subtract_product_matches_nalgebra()
+    {
+        for n in [0, 1, 31, 32, 33, 127, 130, 128 + 256, 500]
+        {
+            let factor = DMatrix::from_fn(n, 7, |i, j| ((i * 7 + j) as f64).sin());
+            let mut matrix = DMatrix::from_element(7, 7, 2.);
+            let expected = &matrix - factor.transpose() * &factor;
+            subtract_product(&mut matrix, &factor);
+            assert!((matrix - expected).amax() < 1e-11, "size {n}");
+        }
     }
 
     #[test]
