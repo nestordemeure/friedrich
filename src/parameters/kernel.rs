@@ -228,6 +228,7 @@
 //! If your kernel has no such constant, do not implement these functions. In particular:
 //!
 //! - The constant must be close to the variance of the kernel, `kernel(x,x)` is then almost zero. If `kernel(x,x)` is larger than the constant, it is not removed and the precision is the usual one.
+//! - It has no effect if the noise is zero. Use a tiny noise instead.
 //! - A kernel that uses another kernel must also use its constant: the covariance is always the sum of `constant` and `kernel`.
 //!
 //! ### Speed up the computation
@@ -669,29 +670,23 @@ fn squared_norms(inputs: &Inputs) -> Vec<f64>
     norms
 }
 
-/// Computes a power, faster for the small exponents.
+/// Returns the exponent if it is a small integer, for which a few products are faster than `powf`.
+#[inline(always)]
+fn small_exponent(exponent: f64) -> Option<usize>
+{
+    let is_small_integer = (0. ..=16.).contains(&exponent) && exponent.fract() == 0.;
+    is_small_integer.then_some(exponent as usize)
+}
+
+/// Computes a power, faster for the small integers.
 #[inline(always)]
 fn power(x: f64, exponent: f64) -> f64
 {
-    if exponent == 0.
+    match small_exponent(exponent)
     {
-        1.
-    }
-    else if exponent == 1.
-    {
-        x
-    }
-    else if exponent == 2.
-    {
-        x * x
-    }
-    else if exponent == 3.
-    {
-        x * x * x
-    }
-    else
-    {
-        x.powf(exponent)
+        Some(2) => x * x,
+        Some(exponent) => (0..exponent).fold(1., |product, _| product * x),
+        None => x.powf(exponent)
     }
 }
 
@@ -1342,29 +1337,22 @@ impl Default for Polynomial
 #[inline(always)]
 fn power_difference(c: f64, x: f64, exponent: f64) -> f64
 {
-    if exponent == 0.
+    match small_exponent(exponent)
     {
-        0.
-    }
-    else if exponent == 1.
-    {
-        x
-    }
-    else if exponent == 2.
-    {
-        x * (2. * c + x)
-    }
-    else if exponent == 3.
-    {
-        x * (3. * c * (c + x) + x * x)
-    }
-    else if x.abs() < 0.5 * c
-    {
-        power(c, exponent) * (exponent * (x / c).ln_1p()).exp_m1()
-    }
-    else
-    {
-        power(c + x, exponent) - power(c, exponent)
+        Some(2) => x * (2. * c + x),
+        Some(exponent) =>
+        {
+            // formula: (c + x)^(k+1) - c^(k+1) = (c + x) * ((c + x)^k - c^k) + x * c^k
+            let (mut difference, mut power) = (0., 1.);
+            for _ in 0..exponent
+            {
+                difference = (c + x) * difference + x * power;
+                power *= c;
+            }
+            difference
+        }
+        None if x.abs() < 0.5 * c => c.powf(exponent) * (exponent * (x / c).ln_1p()).exp_m1(),
+        None => (c + x).powf(exponent) - c.powf(exponent)
     }
 }
 
@@ -1854,34 +1842,7 @@ impl Default for HyperTan
     }
 }
 
-impl HyperTan
-{
-    /// Computes the kernel without its constant from the dot product of the inputs.
-    fn covariance(&self, product: f64) -> f64
-    {
-        let x = self.alpha * product;
-        let constant = self.constant();
-        if constant == 0. || x.abs() > 1.
-        {
-            return (x + self.c).tanh() - constant;
-        }
-        // formula: tanh(x + c) - tanh(c) = tanh(x) * (1 - tanh(c)²) / (1 + tanh(x) * tanh(c))
-        let tanh = x.tanh();
-        tanh / (self.c.cosh().powi(2) * (1. + tanh * constant))
-    }
-
-    /// Computes the derivative of the kernel for alpha and c, without its constant, from the dot product of the inputs.
-    fn covariance_gradient(&self, product: f64) -> (f64, f64)
-    {
-        let derivative = 1. / (self.alpha * product + self.c).cosh().powi(2);
-        let constant = self.constant();
-        // formula: 1 / cosh(a)² - 1 / cosh(b)² = (tanh(b) - tanh(a)) * (tanh(b) + tanh(a))
-        let covariance = self.covariance(product);
-        let grad_c = if constant == 0. { derivative } else { -covariance * (covariance + 2. * constant) };
-        (product * derivative, grad_c)
-    }
-}
-
+// It has no separate constant: it is not always a valid covariance, what is left could give wrong uncertainties.
 impl Kernel for HyperTan
 {
     fn nb_parameters(&self) -> usize
@@ -1891,29 +1852,24 @@ impl Kernel for HyperTan
 
     fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        self.covariance(dot(x, y))
+        (self.alpha * dot(x, y) + self.c).tanh()
     }
 
     fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        (gradient[0], gradient[1]) = self.covariance_gradient(dot(x, y));
-    }
-
-    fn constant(&self) -> f64
-    {
-        self.c.tanh().max(0.)
-    }
-
-    fn constant_gradient(&self, gradient: &mut [f64])
-    {
-        gradient[0] = 0.;
-        gradient[1] = if self.constant() > 0. { 1. / self.c.cosh().powi(2) } else { 0. };
+        let product = dot(x, y);
+        let grad_c = 1. / (self.alpha * product + self.c).cosh().powi(2);
+        gradient[0] = product * grad_c;
+        gradient[1] = grad_c;
     }
 
     fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
     {
         dots(x, inputs, covariances);
-        covariances.iter_mut().for_each(|covariance| *covariance = self.covariance(*covariance));
+        for covariance in covariances
+        {
+            *covariance = (self.alpha * *covariance + self.c).tanh();
+        }
     }
 
     fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
@@ -1922,7 +1878,8 @@ impl Kernel for HyperTan
         dots(x, inputs, gradients_alpha);
         for (gradient_alpha, gradient_c) in gradients_alpha.iter_mut().zip(gradients_c)
         {
-            (*gradient_alpha, *gradient_c) = self.covariance_gradient(*gradient_alpha);
+            *gradient_c = 1. / (self.alpha * *gradient_alpha + self.c).cosh().powi(2);
+            *gradient_alpha *= *gradient_c;
         }
     }
 
@@ -2779,79 +2736,37 @@ impl Default for NeuralNetwork
 
 impl NeuralNetwork
 {
-    /// Computes the kernel without its constant and its amplitude, from the dot products of the inputs.
-    #[inline(always)]
-    fn similarity(&self, xy: f64, xx: f64, yy: f64) -> f64
+    /// Computes the kernel from the dot products of the inputs.
+    fn covariance(&self, xy: f64, xx: f64, yy: f64) -> f64
     {
-        // The constant is the value of the kernel when the inputs are zero.
-        // formula: asin(sine) - asin(sine0), where sine0 = 2 * bias / (1 + 2 * bias)
-        let bias = 2. * self.bias.abs();
-        let weight = 2. * self.weight.abs() / (1. + bias);
-        let (xy, xx, yy) = (weight * xy, weight * xx, weight * yy);
-        let sine0 = bias / (1. + bias);
-        let cosine0 = (1. + 2. * bias).sqrt() / (1. + bias);
-        // The square root of the product could be infinite.
-        let norm = (1. + xx).sqrt() * (1. + yy).sqrt();
-        let norm_m1 = if norm > 2. { norm - 1. } else { (xx + yy + xx * yy) / (1. + norm) };
+        let (bias, weight) = (self.bias.abs(), self.weight.abs());
+        let product = 2. * (bias + weight * xy);
+        let d1 = 1. + 2. * (bias + weight * xx);
+        let d2 = 1. + 2. * (bias + weight * yy);
         // Rounding errors can give a sine that is slightly above one.
-        let sine = ((sine0 + xy) / norm).clamp(-1., 1.);
-        // formula: cosine² = 1 - sine², without its rounding errors when the sine is close to one
-        let cosine_squared = cosine0 * cosine0 + xx + yy + xx * yy - xy * (2. * sine0 + xy);
-        let cosine = if cosine_squared.is_finite()
-        {
-            cosine_squared.max(0.).sqrt() / norm
-        }
-        else
-        {
-            (1. - sine * sine).sqrt()
-        };
-        // Equal to sine - sine0.
-        let difference = (xy - sine0 * norm_m1) / norm;
-        // formula: angle - angle0 = atan(sin(angle - angle0) / cos(angle - angle0))
-        let difference_sine = difference * (cosine0 + sine0 * (sine + sine0) / (cosine + cosine0));
-        let difference_cosine = cosine * cosine0 + sine * sine0;
-        // The arcsine is faster, but it is not precise when the sine is close to one.
-        let angle = if difference_sine.abs() < 0.7 && difference_cosine > 0.
-        {
-            difference_sine.asin()
-        }
-        else
-        {
-            difference_sine.atan2(difference_cosine)
-        };
-        std::f64::consts::FRAC_2_PI * angle
+        let sine = (product / (d1 * d2).sqrt()).clamp(-1., 1.);
+        self.ampl.abs() * std::f64::consts::FRAC_2_PI * sine.asin()
     }
 
-    /// Computes the derivative of the kernel for each parameter, without its constant, from the dot products of the inputs.
+    /// Computes the derivative of the kernel for each parameter from the dot products of the inputs.
     fn covariance_gradient(&self, xy: f64, xx: f64, yy: f64) -> [f64; 3]
     {
-        let factor = self.ampl.abs() * std::f64::consts::FRAC_2_PI;
-        let (bias, weight) = (2. * self.bias.abs(), 2. * self.weight.abs());
-        let (wxy, wxx, wyy) = (weight * xy, weight * xx, weight * yy);
-        let d = 1. + bias;
-        let (d1, d2) = (d + wxx, d + wyy);
-        // formula: derivative of asin(product / sqrt(d1 * d2)) = numerator / (v * w), where
-        // v = d1 * d2, w = sqrt(d1 * d2 - product²), numerator = 2 * d1 * d2 - product * (d1 + d2) for the bias
-        let product = bias + wxy;
-        let v = d1 * d2;
-        let v_difference = d * (wxx + wyy) + wxx * wyy;
-        let w_squared_difference = v_difference - wxy * (2. * bias + wxy);
-        let w = (1. + 2. * bias + w_squared_difference).max(f64::EPSILON * v).sqrt();
-        let grad_weight = factor * (2. * xy - product * (xx / d1 + yy / d2)) / w;
-
-        // The derivative for the bias minus its value when the inputs are zero, which is numerator0 / (v0 * w0).
-        let (numerator0, v0, w0) = (2. * d, d * d, (1. + 2. * bias).sqrt());
-        let numerator_difference = 2. * v_difference - bias * (wxx + wyy) - wxy * (2. * d + wxx + wyy);
-        let w_difference = w_squared_difference / (w + w0);
-        let grad_bias = factor
-                        * (numerator_difference / (v * w)
-                           - numerator0 / v0 / w0 * (v_difference / v + v0 / v * w_difference / w));
-        [self.bias.signum() * grad_bias,
-         self.weight.signum() * grad_weight,
-         self.ampl.signum() * self.similarity(xy, xx, yy)]
+        let (bias, weight) = (self.bias.abs(), self.weight.abs());
+        let product = 2. * (bias + weight * xy);
+        let d1 = 1. + 2. * (bias + weight * xx);
+        let d2 = 1. + 2. * (bias + weight * yy);
+        let norm = (d1 * d2).sqrt();
+        let sine = (product / norm).clamp(-1., 1.);
+        // d(asin(sine)) = d(sine) / sqrt(1 - sine²)
+        let cosine = (1. - sine * sine).max(f64::EPSILON).sqrt();
+        let factor = self.ampl.abs() * std::f64::consts::FRAC_2_PI / (norm * cosine);
+        [self.bias.signum() * factor * (2. - product * (1. / d1 + 1. / d2)),
+         self.weight.signum() * factor * (2. * xy - product * (xx / d1 + yy / d2)),
+         self.ampl.signum() * std::f64::consts::FRAC_2_PI * sine.asin()]
     }
 }
 
+// It has no separate constant: what is left has large rounding errors for inputs far from zero, which gives wrong uncertainties.
 impl Kernel for NeuralNetwork
 {
     fn nb_parameters(&self) -> usize
@@ -2861,27 +2776,12 @@ impl Kernel for NeuralNetwork
 
     fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        self.ampl.abs() * self.similarity(dot(x, y), dot(x, x), dot(y, y))
+        self.covariance(dot(x, y), dot(x, x), dot(y, y))
     }
 
     fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
         gradient.copy_from_slice(&self.covariance_gradient(dot(x, y), dot(x, x), dot(y, y)));
-    }
-
-    fn constant(&self) -> f64
-    {
-        let bias = 2. * self.bias.abs();
-        self.ampl.abs() * std::f64::consts::FRAC_2_PI * (bias / (1. + bias)).asin()
-    }
-
-    fn constant_gradient(&self, gradient: &mut [f64])
-    {
-        let bias = 2. * self.bias.abs();
-        gradient[0] = self.bias.signum() * self.ampl.abs() * std::f64::consts::FRAC_2_PI * 2.
-                      / ((1. + bias) * (1. + 2. * bias).sqrt());
-        gradient[1] = 0.;
-        gradient[2] = self.ampl.signum() * std::f64::consts::FRAC_2_PI * (bias / (1. + bias)).asin();
     }
 
     fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
@@ -2890,7 +2790,7 @@ impl Kernel for NeuralNetwork
         dots(x, inputs, covariances);
         for (covariance, yy) in covariances.iter_mut().zip(squared_norms(inputs))
         {
-            *covariance = self.ampl.abs() * self.similarity(*covariance, xx, yy);
+            *covariance = self.covariance(*covariance, xx, yy);
         }
     }
 
@@ -3482,20 +3382,7 @@ mod tests
     {
         // Computed with 60 digits.
         for (name, value, expected) in
-            [("NeuralNetwork",
-              NeuralNetwork::new(1.0, 1.0, 1.).kernel(&[1e-06], &[2e-06]),
-              1.8980334491124086e-13),
-             ("NeuralNetwork",
-              NeuralNetwork::new(10000.0, 0.001, 1.).kernel(&[0.5], &[-0.25]),
-              -1.7901692715831477e-06),
-             ("NeuralNetwork",
-              NeuralNetwork::new(50000.0, 0.0005, 1.).kernel(&[3.0], &[2.5]),
-              -1.7782606808449813e-07),
-             ("NeuralNetwork", NeuralNetwork::new(0.1, 10.0, 1.).kernel(&[0.75], &[0.5]), 0.5735434864593559),
-             ("HyperTan", HyperTan::new(1.0, 0.5).kernel(&[1e-06], &[2e-06]), 1.5728954659304009e-12),
-             ("HyperTan", HyperTan::new(0.25, 2.0).kernel(&[0.5], &[-0.5]), -0.004692286761134392),
-             ("HyperTan", HyperTan::new(1.0, 0.5).kernel(&[3.0], &[-2.0]), -1.4620837544163137),
-             ("Polynomial", Polynomial::new(1.0, 2.0, 2.0).kernel(&[1e-06], &[1e-06]), 4.000000000001e-12),
+            [("Polynomial", Polynomial::new(1.0, 2.0, 2.0).kernel(&[1e-06], &[1e-06]), 4.000000000001e-12),
              ("Polynomial", Polynomial::new(1.0, 2.0, 3.0).kernel(&[0.001], &[-0.001]), -1.1999994000001e-05),
              ("Polynomial", Polynomial::new(0.5, 4.0, 5.0).kernel(&[0.0001], &[0.01]), 0.00064000016000002),
              ("Polynomial",
@@ -3521,14 +3408,12 @@ mod tests
         check("Exponential", Exponential::default());
         check("Matern1", Matern1::default());
         check("Matern2", Matern2::default());
-        check("HyperTan", HyperTan::new(1., 1.));
         check("InverseMultiquadric", InverseMultiquadric::default());
         check("RationalQuadratic", RationalQuadratic::default());
         check("Constant", Constant::default());
         check("Periodic", Periodic::default());
         check("GaussianArd", GaussianArd::default());
         check("Matern2Ard", Matern2Ard::default());
-        check("NeuralNetwork", NeuralNetwork::default());
         check("OnColumns", OnColumns::new(vec![0], Gaussian::default()));
         check("KernelSum", KernelArith(Gaussian::default()) + KernelArith(Linear::default()));
         check("KernelProd", KernelArith(Gaussian::default()) * KernelArith(Linear::default()));

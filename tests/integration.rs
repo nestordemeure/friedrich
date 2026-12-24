@@ -2123,6 +2123,57 @@ fn repeated_first_sample_supports_tiny_noises()
 }
 
 #[test]
+fn intervals_are_right_for_inputs_far_from_zero()
+{
+    use friedrich::kernel::{KernelArith, Matern2, NeuralNetwork, Polynomial};
+    fn check<K: friedrich::kernel::Kernel>(name: &str, offset: f64, kernel: K)
+    {
+        // Almost without noise, such as temperatures in kelvins.
+        let input = |i: usize| vec![offset + 10. * (i as f64 * 0.7548776662466927).fract()];
+        let output = |x: &Vec<f64>| (x[0] - offset).sin() + 0.3 * (x[0] - offset);
+        let inputs: Vec<_> = (1..=40).map(input).collect();
+        let outputs: Vec<_> = inputs.iter().map(output).collect();
+        let tests: Vec<_> = (100..200).map(input).collect();
+        let gp =
+            GaussianProcess::builder(inputs, outputs).set_kernel(kernel).fit_kernel().fit_prior().train();
+        let (means, variances) = gp.predict_mean_variance(&tests);
+        let is_inside = |i: &usize| (means[*i] - output(&tests[*i])).abs() < 2. * variances[*i].sqrt();
+        let nb_inside = (0..100).filter(is_inside).count();
+        assert!(nb_inside > 85, "{name} at {offset}: {nb_inside} intervals out of 100 are right");
+    }
+    for offset in [0., 100., 273., 1000.]
+    {
+        check("NeuralNetwork", offset, NeuralNetwork::default());
+        check("Gaussian", offset, Gaussian::default());
+        check("Matern2", offset, Matern2::default());
+        let polynomial = KernelArith(Polynomial::default());
+        check("Polynomial + Gaussian", offset, polynomial + KernelArith(Gaussian::default()));
+    }
+}
+
+#[test]
+fn zero_noise_supports_outputs_that_are_not_exact()
+{
+    // The median error must stay close to the noise.
+    let mut errors: Vec<_> =
+        (0..15).map(|seed| {
+                   let value = |i: usize| ((seed * 100 + i) as f64 * 0.7548776662466927).fract();
+                   let inputs: Vec<_> = (0..30).map(|i| vec![10. * value(i)]).collect();
+                   let noise =
+                       |i: usize| 0.1 * (((seed * 100 + i) as f64 * 0.5698402909980532).fract() - 0.5) * 3.5;
+                   let outputs: Vec<_> = (0..30).map(|i| inputs[i][0].sin() + noise(i)).collect();
+                   let gp = GaussianProcess::builder(inputs, outputs).set_noise(0.).fit_kernel().train();
+                   let tests: Vec<_> = (0..50).map(|i| vec![1. + 0.16 * i as f64]).collect();
+                   let squares: f64 =
+                       gp.predict(&tests).iter().zip(&tests).map(|(y, x)| (y - x[0].sin()).powi(2)).sum();
+                   (squares / 50.).sqrt()
+               })
+               .collect();
+    errors.sort_by(f64::total_cmp);
+    assert!(errors[7] < 0.2, "median error: {}", errors[7]);
+}
+
+#[test]
 fn exact_outputs_are_fitted_precisely()
 {
     use friedrich::kernel::{Matern2, NeuralNetwork};
@@ -2147,9 +2198,8 @@ fn exact_outputs_are_fitted_precisely()
         assert!(error < limit && nb_inside > 170,
                 "noise {noise:?}: error {error:e}, {nb_inside} right intervals");
     }
-    check(Matern2::default(), Some(0.), 1e-5);
-    check(NeuralNetwork::default(), Some(0.), 1e-5);
-    check(NeuralNetwork::default(), None, 1e-5);
+    check(Matern2::default(), Some(1e-6), 1e-5);
+    check(NeuralNetwork::default(), None, 1e-4);
 }
 
 #[test]

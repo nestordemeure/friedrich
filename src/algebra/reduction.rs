@@ -7,24 +7,6 @@ use nalgebra::{DMatrix, DVector, RowDVector};
 /// The minimum of the noise changes when the reduction stops, a smaller ratio gives a large change that blocks the fit.
 const MAXIMUM_REST_RATIO: f64 = 1.;
 
-/// Returns true if no other input is identical to the first one, according to the kernel.
-fn is_first_input_unique<K: Kernel>(kernel: &K, inputs: Inputs) -> bool
-{
-    let first = inputs.row(0);
-    let first_variance = kernel.kernel(first, first);
-    let mut covariances = vec![0.; inputs.nrows()];
-    kernel.kernel_batch(first, &inputs, &mut covariances);
-    // Half of the variance of the difference between the outputs of the two inputs.
-    let differences: Vec<_> = (1..inputs.nrows()).map(|i| {
-                                                     let input = inputs.row(i);
-                                                     (kernel.kernel(input, input) + first_variance) / 2.
-                                                     - covariances[i]
-                                                 })
-                                                 .collect();
-    let largest = differences.iter().copied().fold(0., f64::max);
-    differences.into_iter().all(|difference| difference > 1e-12 * largest)
-}
-
 /// First step of the Cholesky decomposition of the training covariance, computed without its rounding errors.
 ///
 /// With a large length scale, all the covariances are almost equal to the constant of the kernel.
@@ -36,7 +18,7 @@ fn is_first_input_unique<K: Kernel>(kernel: &K, inputs: Inputs) -> bool
 /// Nothing is removed if:
 /// - the kernel does not have a constant,
 /// - the variances are larger than the constant once it is removed, such as the ones of a linear kernel far from zero: their rounding errors would replace the ones of the constant,
-/// - the reference does not have a noise and another sample has the same input, as its weight would be infinite.
+/// - the reference does not have a noise, as it would give an infinite weight to the samples that have the same input.
 pub struct Reduction<'a, K: Kernel>
 {
     kernel: &'a K,
@@ -55,14 +37,14 @@ impl<'a, K: Kernel> Reduction<'a, K>
     pub fn new(kernel: &'a K, training_inputs: Inputs<'a>, noise_variance: f64) -> Self
     {
         let maximum = MAXIMUM_REST_RATIO * kernel.constant();
+        // The square of a tiny noise can be zero.
         let is_useful = maximum.is_normal()
                         && maximum > 0.
+                        && noise_variance.is_normal()
                         && (0..training_inputs.nrows()).all(|i| {
-                               let input = training_inputs.row(i);
-                               kernel.kernel(input, input).abs() <= maximum
-                           })
-                        // The square of a tiny noise can be zero.
-                        && (noise_variance.is_normal() || is_first_input_unique(kernel, training_inputs));
+                                                           let input = training_inputs.row(i);
+                                                           kernel.kernel(input, input).abs() <= maximum
+                                                       });
         Self::with_nb_steps(kernel, training_inputs, noise_variance, usize::from(is_useful))
     }
 
