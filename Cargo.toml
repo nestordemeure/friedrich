@@ -1,6 +1,6 @@
 [package]
 name = "friedrich"
-version = "0.8.2"
+version = "0.9.0"
 authors = ["Nestor Demeure"]
 edition = "2024"
 rust-version = "1.89"
