@@ -5,7 +5,7 @@
 //!
 //! ```rust
 //! # use friedrich::gaussian_process::GaussianProcess;
-//! use friedrich::prior::{LinearPrior, Prior};
+//! use friedrich::prior::LinearPrior;
 //!
 //! # let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
 //! # let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
@@ -44,11 +44,6 @@
 //!
 //! impl Prior for Parabola
 //! {
-//!     fn default(_input_dimension: usize) -> Self
-//!     {
-//!         Parabola { weights: DVector::zeros(3) }
-//!     }
-//!
 //!     fn prior<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> DVector<f64>
 //!     {
 //!         self.functions(inputs).unwrap() * &self.weights
@@ -68,7 +63,7 @@
 //!
 //! let training_inputs: Vec<_> = (0..20).map(|i| vec![0.1 * i as f64]).collect();
 //! let training_outputs: Vec<_> = training_inputs.iter().map(|x| 1. + x[0] * x[0] + 0.1 * (9. * x[0]).sin()).collect();
-//! let gp = GaussianProcess::builder(training_inputs, training_outputs).set_prior(<Parabola as Prior>::default(1))
+//! let gp = GaussianProcess::builder(training_inputs, training_outputs).set_prior(Parabola { weights: DVector::zeros(3) })
 //!                                                                     .fit_prior()
 //!                                                                     .fit_kernel()
 //!                                                                     .train();
@@ -89,9 +84,6 @@ use nalgebra::{storage::Storage, DMatrix, DVector, Dyn, U1};
 /// User-defined priors should implement this trait, see the [module](crate::prior) for an example.
 pub trait Prior
 {
-    /// Default value for the prior, given the number of columns of the inputs.
-    fn default(input_dimension: usize) -> Self;
-
     /// Takes a matrix with one input per row and returns one output per input.
     fn prior<S: Storage<f64, Dyn, Dyn>>(&self, input: &SMatrix<S>) -> DVector<f64>;
 
@@ -136,17 +128,12 @@ pub trait Prior
 /// The Zero prior.
 ///
 /// This prior always returns zero.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct ZeroPrior {}
 
 impl Prior for ZeroPrior
 {
-    fn default(_input_dimension: usize) -> Self
-    {
-        Self {}
-    }
-
     fn prior<S: Storage<f64, Dyn, Dyn>>(&self, input: &SMatrix<S>) -> DVector<f64>
     {
         DVector::zeros(input.nrows())
@@ -159,7 +146,7 @@ impl Prior for ZeroPrior
 ///
 /// This prior returns a constant.
 /// It can be fitted on the training data, which is known as [ordinary kriging](https://en.wikipedia.org/wiki/Kriging#Ordinary_kriging).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct ConstantPrior
 {
@@ -178,11 +165,6 @@ impl ConstantPrior
 
 impl Prior for ConstantPrior
 {
-    fn default(_input_dimension: usize) -> Self
-    {
-        Self::new(0f64)
-    }
-
     fn prior<S: Storage<f64, Dyn, Dyn>>(&self, input: &SMatrix<S>) -> DVector<f64>
     {
         DVector::from_element(input.nrows(), self.c)
@@ -220,6 +202,12 @@ pub struct LinearPrior
 
 impl LinearPrior
 {
+    /// Constructs a linear prior that is zero until it is fitted, given the number of columns of the inputs.
+    pub fn default(input_dimension: usize) -> Self
+    {
+        Self { weights: DVector::zeros(input_dimension), intercept: 0f64 }
+    }
+
     /// Constructs a new linear prior.
     /// It returns `input * weights + intercept`.
     pub fn new(weights: DVector<f64>, intercept: f64) -> Self
@@ -230,11 +218,6 @@ impl LinearPrior
 
 impl Prior for LinearPrior
 {
-    fn default(input_dimension: usize) -> Self
-    {
-        Self { weights: DVector::zeros(input_dimension), intercept: 0f64 }
-    }
-
     fn prior<S: Storage<f64, Dyn, Dyn>>(&self, input: &SMatrix<S>) -> DVector<f64>
     {
         let mut result = input * &self.weights;

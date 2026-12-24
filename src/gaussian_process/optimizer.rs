@@ -12,8 +12,9 @@
 //! The parameters are fitted in log-scale as their magnitude matters more than their precise value.
 //! The exceptions are the parameters that are zero or that can change sign.
 
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use nalgebra::{DMatrix, DVector};
+use std::time::Duration;
 
 use super::fitted_prior::FittedPrior;
 use super::GaussianProcess;
@@ -265,7 +266,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         {
             return Ok(());
         }
+        // The clock of the standard library does not support WebAssembly.
         let time_start = Utc::now();
+        let is_too_long = || (Utc::now() - time_start).to_std().is_ok_and(|duration| duration > max_time);
 
         // The sign of a negative zero has no meaning.
         let start: Vec<_> = self.kernel.get_parameters().iter().map(|p| p + 0.).collect();
@@ -297,7 +300,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             // The damping insures that the matrix can be inverted and that the step is finite.
             let mut damping = 1e-8 * (curvature.diagonal().max() + gradient.amax()) + f64::MIN_POSITIVE;
             let mut step = damped_step(&gradient, &curvature, damping)?;
-            if gradient.dot(&step) / 2. < tolerance || Utc::now().signed_duration_since(time_start) > max_time
+            if gradient.dot(&step) / 2. < tolerance || is_too_long()
             {
                 break;
             }

@@ -1,9 +1,9 @@
 use super::{check_sample_noises, CholeskyError, GaussianProcess};
 use crate::algebra::output_variance;
 use crate::conversion::Input;
-use crate::parameters::kernel::Kernel;
-use crate::parameters::prior::Prior;
-use chrono::Duration;
+use crate::parameters::kernel::{Gaussian, Kernel};
+use crate::parameters::prior::{ConstantPrior, Prior};
+use std::time::Duration;
 use nalgebra::{DMatrix, DVector};
 
 /// Builder to set the parameters of a gaussian process.
@@ -56,7 +56,7 @@ pub struct GaussianProcessBuilder<KernelType: Kernel, PriorType: Prior>
     training_outputs: DVector<f64>
 }
 
-impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, PriorType>
+impl GaussianProcessBuilder<Gaussian, ConstantPrior>
 {
     /// Builds a new gaussian process with default parameters.
     ///
@@ -71,13 +71,13 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
         let training_inputs = T::into_dmatrix(training_inputs);
         let training_outputs = T::into_dvector(training_outputs);
         // makes builder
-        let prior = PriorType::default(training_inputs.ncols());
-        let kernel = KernelType::default();
+        let prior = ConstantPrior::default();
+        let kernel = Gaussian::default();
         let should_fit_kernel = false;
         let should_fit_prior = false;
         let max_iter = 100;
         let tolerance = 0.01;
-        let max_time = Duration::seconds(3600);
+        let max_time = Duration::from_secs(3600);
         GaussianProcessBuilder { prior,
                                  kernel,
                                  noise: None,
@@ -90,7 +90,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
                                  training_inputs,
                                  training_outputs }
     }
+}
 
+impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, PriorType>
+{
     //----------------------------------------------------------------------------------------------
     // SETTERS
 
@@ -173,11 +176,12 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
 
     /// Sets the stopping criteria of the fit of the noise and kernel parameters.
     ///
-    /// The fit runs for a maximum of `max_iter` iterations and stops prematurely if the next one should improve the log-likelihood by less than `tolerance`.
+    /// The fit runs for a maximum of `max_iter` iterations and stops prematurely if the next one should improve the log-likelihood by less than `tolerance`
+    /// or if it runs for more than `max_time`, which is checked between iterations.
     /// A smaller `tolerance` gives more precise parameters.
-    pub fn set_fit_parameters(self, max_iter: usize, tolerance: f64) -> Self
+    pub fn set_fit_parameters(self, max_iter: usize, tolerance: f64, max_time: Duration) -> Self
     {
-        GaussianProcessBuilder { max_iter, tolerance, ..self }
+        GaussianProcessBuilder { max_iter, tolerance, max_time, ..self }
     }
 
     /// Asks for the noise and the parameters of the kernel to be fitted on the training data.

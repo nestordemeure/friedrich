@@ -175,7 +175,7 @@ fn fit_improves_likelihood_of_non_scalable_kernel()
                                                               .train();
 
         let before = gp.likelihood();
-        gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+        gp.fit_parameters(false, true, 100, 0.01, std::time::Duration::from_secs(60));
         assert!(gp.likelihood() > before, "noise {noise}: from {before} to {}", gp.likelihood());
         assert!(gp.noise() > 0.02 && gp.noise() < 0.2, "noise {noise} was fitted to {}", gp.noise());
     }
@@ -191,7 +191,7 @@ fn one_step_fit_uses_optimal_scale()
         GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(kernel).set_noise(noise).train()
     };
     let mut gp = build(1.0, 3.0);
-    gp.fit_parameters(false, true, 1, 0.0, chrono::Duration::seconds(60));
+    gp.fit_parameters(false, true, 1, 0.0, std::time::Duration::from_secs(60));
 
     // The amplitude step is 10% at most, thus rescaling again must not help much.
     for factor in [0.5f64, 2.0]
@@ -208,7 +208,7 @@ fn fit_does_not_depend_on_parameter_sign()
         let (inputs, outputs) = noisy_sine();
         let kernel = friedrich::kernel::Gaussian::new(ls, 1.0);
         let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(0.1).train();
-        gp.fit_parameters(false, true, 50, 0.001, chrono::Duration::seconds(60));
+        gp.fit_parameters(false, true, 50, 0.001, std::time::Duration::from_secs(60));
         gp.kernel().ls
     };
     let (positive, negative) = (fit(0.5), fit(-0.5));
@@ -289,7 +289,7 @@ fn fit_avoids_the_parameters_that_cannot_be_trained()
     let kernel = TestKernel { gaussian: Gaussian::new(0.5, 1.0), max_ls: 1.0 };
     let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(0.1).train();
 
-    gp.fit_parameters(false, true, 1000, 0.0, chrono::Duration::seconds(60));
+    gp.fit_parameters(false, true, 1000, 0.0, std::time::Duration::from_secs(60));
 
     assert!(gp.kernel().gaussian.ls > 0.5 && gp.kernel().gaussian.ls <= 1.0,
             "got {}",
@@ -313,7 +313,7 @@ fn check_repeated_fits(new_input: impl Fn(usize) -> f64)
         let (mean, variance): (f64, f64) = gp.predict_mean_variance(&vec![1.7]);
         assert!(mean.is_finite() && variance.is_finite(), "add_samples {i}: {mean} {variance}");
 
-        gp.fit_parameters(true, true, 100, 0.05, chrono::Duration::seconds(60));
+        gp.fit_parameters(true, true, 100, 0.05, std::time::Duration::from_secs(60));
         let (mean, variance): (f64, f64) = gp.predict_mean_variance(&vec![1.7]);
         assert!(mean.is_finite() && variance.is_finite(), "fit_parameters {i}: {mean} {variance}");
     }
@@ -535,7 +535,7 @@ fn a_fit_never_reduces_the_likelihood()
                                                                               .set_noise(0.1)
                                                                               .train();
         let before = gp.likelihood();
-        gp.fit_parameters(false, true, max_iter, tolerance, chrono::Duration::seconds(60));
+        gp.fit_parameters(false, true, max_iter, tolerance, std::time::Duration::from_secs(60));
         assert!(gp.likelihood() >= before, "{max_iter} steps: from {before} to {}", gp.likelihood());
     }
 }
@@ -589,7 +589,7 @@ fn predictions_follow_every_update()
         inputs.push(x);
         outputs.push(y);
         check(&gp, &inputs, &outputs);
-        gp.fit_parameters(fit_prior, fit_kernel, 10, 0.05, chrono::Duration::seconds(60));
+        gp.fit_parameters(fit_prior, fit_kernel, 10, 0.05, std::time::Duration::from_secs(60));
         check(&gp, &inputs, &outputs);
     }
 }
@@ -597,7 +597,7 @@ fn predictions_follow_every_update()
 #[test]
 fn set_parameters_is_equivalent_to_a_new_model()
 {
-    use friedrich::prior::{ConstantPrior, Prior};
+    use friedrich::prior::ConstantPrior;
     let (inputs, outputs) = noisy_sine();
     let point = vec![1.1];
     let mut gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).fit_kernel().fit_prior().train();
@@ -611,7 +611,7 @@ fn set_parameters_is_equivalent_to_a_new_model()
     assert!((gp.likelihood() - new.likelihood()).abs() < 1e-9);
 
     // The model is unchanged after an error.
-    assert!(gp.try_set_parameters(ConstantPrior::default(1), Gaussian::new(f64::NAN, 1.0), 0.1).is_err());
+    assert!(gp.try_set_parameters(ConstantPrior::default(), Gaussian::new(f64::NAN, 1.0), 0.1).is_err());
     assert_eq!(gp.predict_mean_variance(&point), (mean, variance));
     assert_eq!((gp.kernel().ls, gp.noise()), (3.0, 0.4));
 }
@@ -637,7 +637,7 @@ fn constant_sample_noises_are_equivalent_to_the_noise()
     }
 
     // The fit keeps the noise of the samples.
-    gp.fit_parameters(true, true, 20, 0.0, chrono::Duration::seconds(60));
+    gp.fit_parameters(true, true, 20, 0.0, std::time::Duration::from_secs(60));
     assert_eq!(gp.sample_noises(), Some([0.4; 40].as_slice()));
     assert!(gp.likelihood() > expected.likelihood());
     let refitted =
@@ -789,7 +789,7 @@ fn noise_can_be_fitted_after_a_start_from_identical_outputs()
         let start_inputs: Vec<_> = (1..=nb_starts).map(|i| vec![-std::f64::consts::PI * i as f64]).collect();
         let mut gp = GaussianProcess::default(start_inputs, vec![0.0; nb_starts]);
         gp.add_samples(&inputs, &outputs);
-        gp.fit_parameters(true, true, 1000, 0.001, chrono::Duration::seconds(60));
+        gp.fit_parameters(true, true, 1000, 0.001, std::time::Duration::from_secs(60));
         assert!((0.2..0.5).contains(&gp.noise()), "noise: {}", gp.noise());
     }
 }
@@ -873,7 +873,7 @@ fn parameters_that_start_at_zero_are_fitted()
     let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(friedrich::kernel::Linear::new(0.))
                                                           .set_noise(0.1)
                                                           .train();
-    gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+    gp.fit_parameters(false, true, 100, 0.01, std::time::Duration::from_secs(60));
     assert!(gp.kernel().c > 0.1, "c: {}", gp.kernel().c);
 }
 
@@ -972,14 +972,14 @@ fn some_parameters_can_change_sign()
             let mut gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(start.clone())
                                                                                   .set_noise(0.1)
                                                                                   .train();
-            gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+            gp.fit_parameters(false, true, 100, 0.01, std::time::Duration::from_secs(60));
             let found = gp.kernel().center / scale;
             assert!((found - center).abs() < 0.05, "scale {scale}: {found}, expected {center}");
 
             // The combined kernels use the right index.
             let kernel = KernelArith(Constant::default()) * KernelArith(OnColumns::new(vec![0], start));
             let mut gp = GaussianProcess::builder(inputs, outputs).set_kernel(kernel).set_noise(0.1).train();
-            gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+            gp.fit_parameters(false, true, 100, 0.01, std::time::Duration::from_secs(60));
             let found = gp.kernel().get_parameters()[1] / scale;
             assert!((found - center).abs() < 0.05, "combined, scale {scale}: {found}, expected {center}");
         }
@@ -990,13 +990,13 @@ fn some_parameters_can_change_sign()
 fn fit_recovers_from_a_noise_that_is_too_small()
 {
     use friedrich::kernel::{Linear, Polynomial};
-    use friedrich::prior::{Prior, ZeroPrior};
-    let max_time = chrono::Duration::seconds(60);
+    use friedrich::prior::ZeroPrior;
+    let max_time = std::time::Duration::from_secs(60);
     let inputs: Vec<_> = (0..30).map(|i| vec![-2. + 4. * i as f64 / 29.]).collect();
     let outputs: Vec<_> = inputs.iter().map(|x| x[0] * x[0]).collect();
     for noise in [1e-7, 4e-7, 1e-5]
     {
-        let prior = <ZeroPrior as Prior>::default(1);
+        let prior = ZeroPrior::default();
         let mut gp = GaussianProcess::new(prior, Linear::new(2.), noise, inputs.clone(), outputs.clone());
         gp.fit_parameters(false, true, 100, 0.01, max_time);
         assert!(gp.likelihood() > -60., "from a noise of {noise}: {}", gp.likelihood());
@@ -1027,7 +1027,7 @@ fn negative_zero_is_a_zero()
             GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(Gaussian::new(1., ampl))
                                                                      .set_noise(0.1)
                                                                      .train();
-        gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+        gp.fit_parameters(false, true, 100, 0.01, std::time::Duration::from_secs(60));
         gp.likelihood()
     };
     assert_eq!(fit(-0.), fit(0.));
@@ -1070,11 +1070,6 @@ struct BrokenPrior(f64);
 
 impl friedrich::prior::Prior for BrokenPrior
 {
-    fn default(_input_dimension: usize) -> Self
-    {
-        BrokenPrior(0.)
-    }
-
     fn prior<S: Storage<f64, Dyn, Dyn>>(&self, input: &friedrich::SMatrix<S>) -> nalgebra::DVector<f64>
     {
         nalgebra::DVector::from_element(input.nrows(), self.0)
@@ -1092,7 +1087,7 @@ impl friedrich::prior::Prior for BrokenPrior
 fn fitted_prior_that_is_not_finite_is_an_error()
 {
     let (inputs, outputs) = make_noisy_sine();
-    let prior = <BrokenPrior as friedrich::prior::Prior>::default(1);
+    let prior = BrokenPrior(0.);
     let builder = GaussianProcess::builder(inputs, outputs).set_prior(prior).fit_prior();
     assert!(builder.try_train().is_err());
 }
@@ -1195,7 +1190,7 @@ fn fit_does_not_depend_on_the_offset_of_the_outputs()
 #[test]
 fn linear_prior_reports_inputs_that_are_not_finite()
 {
-    use friedrich::prior::{LinearPrior, Prior};
+    use friedrich::prior::LinearPrior;
     for value in [f64::NAN, f64::INFINITY]
     {
         let inputs = vec![vec![1., 2., 3.], vec![4., value, 6.], vec![7., 9., 1.]];
@@ -1210,7 +1205,7 @@ fn linear_prior_reports_inputs_that_are_not_finite()
 fn small_signal_is_found_behind_a_large_trend()
 {
     use friedrich::kernel::Matern2;
-    use friedrich::prior::{LinearPrior, Prior};
+    use friedrich::prior::LinearPrior;
     let signal = |x: f64| (2. * x).sin();
     for slope in [0., 1e3, 1e4]
     {
@@ -1236,7 +1231,7 @@ fn fit_does_not_set_the_noise_to_zero()
     assert!(gp.noise() > 0.);
     let (inputs, outputs) = make_noisy_sine();
     gp.add_samples(&inputs, &outputs);
-    gp.fit_parameters(true, true, 100, 0.01, chrono::Duration::seconds(60));
+    gp.fit_parameters(true, true, 100, 0.01, std::time::Duration::from_secs(60));
     assert!(gp.noise() > 0.1, "noise: {}", gp.noise());
 }
 
@@ -1309,14 +1304,14 @@ fn refitted_prior_uses_the_noise_of_the_samples()
     let outputs: Vec<_> = (0..20).map(|i| if i < 10 { 3. } else { 20. }).collect();
     let noises: Vec<_> = (0..20).map(|i| if i < 10 { 0.1 } else { 100. }).collect();
     gp.add_noisy_samples(&inputs, &outputs, &noises);
-    gp.fit_parameters(true, false, 100, 0.01, chrono::Duration::seconds(60));
+    gp.fit_parameters(true, false, 100, 0.01, std::time::Duration::from_secs(60));
     assert!((gp.prior().c - 3.).abs() < 0.1, "{:?}", gp.prior());
 }
 
 #[test]
 fn equal_sample_noises_are_equivalent_to_a_noise()
 {
-    use friedrich::prior::{LinearPrior, Prior};
+    use friedrich::prior::LinearPrior;
     let (inputs, outputs) = make_noisy_sine();
     let builder = || {
         GaussianProcess::builder(inputs.clone(), outputs.clone()).set_prior(LinearPrior::default(1))
@@ -1371,7 +1366,7 @@ fn uncertainty_of_a_fitted_prior_is_in_the_predictions()
 fn fitted_prior_does_not_bias_the_kernel()
 {
     use friedrich::kernel::SquaredExp;
-    use friedrich::prior::{LinearPrior, Prior};
+    use friedrich::prior::LinearPrior;
     use nalgebra::{DMatrix, DVector};
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     let (length, amplitude, noise) = (1.5, 1., 0.3);
@@ -1408,7 +1403,7 @@ fn fitted_prior_does_not_bias_the_kernel()
 #[test]
 fn prior_with_covariance_supports_difficult_inputs()
 {
-    use friedrich::prior::{LinearPrior, Prior};
+    use friedrich::prior::LinearPrior;
     // Timestamps, a constant column, a column with a large scale and a copy of it.
     let inputs: Vec<_> =
         (0..30).map(|i| {
@@ -1429,7 +1424,7 @@ fn prior_with_covariance_supports_difficult_inputs()
 #[test]
 fn prior_with_covariance_supports_linked_columns()
 {
-    use friedrich::prior::{LinearPrior, Prior};
+    use friedrich::prior::LinearPrior;
     // The sum of the columns is constant.
     let values: Vec<_> = (0..30).map(|i| (i as f64 * 0.618034) % 1.).collect();
     let inputs: Vec<_> = values.iter().map(|x| vec![20. + x, 80. - x]).collect();
@@ -1510,7 +1505,7 @@ fn linear_prior_finds_exact_lines()
 #[test]
 fn linear_prior_ignores_the_rounding_errors_of_linked_columns()
 {
-    use friedrich::prior::{LinearPrior, Prior};
+    use friedrich::prior::LinearPrior;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     // The same quantity in two units, its variations are small compared to its value.
     // The second value is `scale * first + offset`.
@@ -1586,7 +1581,7 @@ fn linear_prior_supports_more_columns_than_samples()
 fn fitted_prior_follows_the_samples_and_the_kernel()
 {
     use friedrich::kernel::SquaredExp;
-    use friedrich::prior::{LinearPrior, Prior};
+    use friedrich::prior::LinearPrior;
     let (inputs, outputs) = make_noisy_sine();
     let kernel = SquaredExp::new(0.8, 1.3);
     let train = |nb_samples: usize, kernel| {
@@ -1612,9 +1607,9 @@ fn fitted_prior_follows_the_samples_and_the_kernel()
     check_same_predictions(&gp, &expected);
 
     let mut gp = train(40, kernel);
-    gp.fit_parameters(false, true, 100, 0.01, chrono::Duration::seconds(60));
+    gp.fit_parameters(false, true, 100, 0.01, std::time::Duration::from_secs(60));
     let mut refitted = gp.clone();
-    refitted.fit_parameters(true, false, 100, 0.01, chrono::Duration::seconds(60));
+    refitted.fit_parameters(true, false, 100, 0.01, std::time::Duration::from_secs(60));
     check_same_predictions(&gp, &refitted);
 }
 
@@ -1664,7 +1659,7 @@ fn kernel_that_overlaps_the_prior_is_fitted()
 fn failed_updates_of_a_fitted_prior_have_no_effect()
 {
     use friedrich::kernel::SquaredExp;
-    use friedrich::prior::{LinearPrior, Prior};
+    use friedrich::prior::LinearPrior;
     let inputs: Vec<_> = (0..20).map(|i| vec![0.1 * i as f64, (i as f64).sin()]).collect();
     let outputs: Vec<_> = inputs.iter().map(|x| 1. + 0.5 * x[0] + 0.5 * x[1] + (5. * x[0]).sin()).collect();
     let mut gp = GaussianProcess::builder(inputs, outputs).set_prior(LinearPrior::default(2))
@@ -1712,11 +1707,6 @@ impl PolynomialPrior
 
 impl friedrich::prior::Prior for PolynomialPrior
 {
-    fn default(_input_dimension: usize) -> Self
-    {
-        PolynomialPrior::new(5, 0., false)
-    }
-
     fn prior<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &friedrich::SMatrix<S>) -> nalgebra::DVector<f64>
     {
         (self.functions(inputs).unwrap() * &self.weights).add_scalar(self.offset)
@@ -1799,11 +1789,6 @@ struct RoundedPrior
 
 impl friedrich::prior::Prior for RoundedPrior
 {
-    fn default(_input_dimension: usize) -> Self
-    {
-        RoundedPrior { weight: 0., period: None }
-    }
-
     fn prior<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &friedrich::SMatrix<S>) -> nalgebra::DVector<f64>
     {
         inputs.column(0).map(|x| match self.period
@@ -1851,4 +1836,20 @@ fn rounding_errors_of_a_prior_are_accepted()
         }
         assert!(gp.predict(&input(100)).is_finite());
     }
+}
+
+#[test]
+fn builder_limits_the_duration_of_the_fit()
+{
+    use std::time::Duration;
+    let (inputs, outputs) = make_noisy_sine();
+    let train = |max_iter, max_time| {
+        GaussianProcess::builder(inputs.clone(), outputs.clone()).set_fit_parameters(max_iter, 0.01, max_time)
+                                                                 .fit_kernel()
+                                                                 .train()
+                                                                 .likelihood()
+    };
+    let without_limit = train(100, Duration::from_secs(3600));
+    let without_time = train(100, Duration::ZERO);
+    assert!(without_time < without_limit - 0.1, "{without_time} {without_limit}");
 }

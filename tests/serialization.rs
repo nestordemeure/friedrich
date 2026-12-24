@@ -31,7 +31,7 @@ fn check<K: Kernel>(mut loaded: Model<K>, kernel: K)
         for gp in [&mut loaded, &mut model]
         {
             gp.add_samples(&vec![vec![5.0], vec![6.0]], &vec![0.5, 0.0]);
-            gp.fit_parameters(true, true, 10, 0.05, chrono::Duration::seconds(60));
+            gp.fit_parameters(true, true, 10, 0.05, std::time::Duration::from_secs(60));
         }
     }
 }
@@ -116,7 +116,7 @@ fn uncertainty_of_the_prior_is_saved()
     let mut gp = make_model(Gaussian::default());
     let point = vec![20.0];
     let known: f64 = gp.predict_variance(&point);
-    gp.fit_parameters(true, false, 10, 0.05, chrono::Duration::seconds(60));
+    gp.fit_parameters(true, false, 10, 0.05, std::time::Duration::from_secs(60));
     let expected: f64 = gp.predict_variance(&point);
     assert!(expected > 1.1 * known);
 

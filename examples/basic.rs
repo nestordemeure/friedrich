@@ -1,4 +1,4 @@
-use chrono::Duration;
+use std::time::Duration;
 use friedrich::gaussian_process::GaussianProcess;
 
 fn main()
@@ -26,7 +26,7 @@ fn main()
         let fit_kernel = true;
         let max_iter = 100;
         let tolerance = 0.01;
-        let max_time = Duration::seconds(3600);
+        let max_time = Duration::from_secs(3600);
         gp.add_samples(&additional_inputs, &additional_outputs);
         gp.fit_parameters(fit_prior, fit_kernel, max_iter, tolerance, max_time);
         println!("model is now updated.");

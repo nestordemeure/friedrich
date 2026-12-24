@@ -2,7 +2,7 @@
 //!
 //! ```rust
 //! # use friedrich::gaussian_process::GaussianProcess;
-//! # use chrono::Duration;
+//! # use std::time::Duration;
 //! // Trains a gaussian process on a dataset of one-dimensional vectors.
 //! let training_inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
 //! let training_outputs = vec![3.0, 4.0, -2.0, -2.0];
@@ -25,7 +25,7 @@
 //! let fit_kernel = true;
 //! let max_iter = 100;
 //! let tolerance = 0.01;
-//! let max_time = Duration::seconds(3600);
+//! let max_time = Duration::from_secs(3600);
 //! gp.add_samples(&additional_inputs, &additional_outputs);
 //! gp.fit_parameters(fit_prior, fit_kernel, max_iter, tolerance, max_time);
 //!
@@ -45,8 +45,8 @@ use crate::algebra::{add_rows_cholesky_cov_matrix, make_cholesky_cov_matrix, mak
 pub use crate::algebra::CholeskyError;
 use crate::conversion::Input;
 use crate::parameters::{kernel, kernel::Kernel, prior, prior::Prior};
-use chrono::Duration;
 use std::fmt::Debug;
+use std::time::Duration;
 use nalgebra::{allocator::Allocator, storage::Storage, Cholesky, DMatrix, DVector, DefaultAllocator, Dim, Dyn,
            Matrix, OMatrix};
 
@@ -173,10 +173,7 @@ impl GaussianProcess<kernel::Gaussian, prior::ConstantPrior>
     /// ```
     pub fn default<T: Input>(training_inputs: T, training_outputs: T::InVector) -> Self
     {
-        GaussianProcessBuilder::<kernel::Gaussian, prior::ConstantPrior>::new(training_inputs,
-                                                                              training_outputs).fit_kernel()
-                                                                                               .fit_prior()
-                                                                                               .train()
+        GaussianProcessBuilder::new(training_inputs, training_outputs).fit_kernel().fit_prior().train()
     }
 
     /// Returns a builder to define specific parameters of the gaussian process.
@@ -205,8 +202,7 @@ impl GaussianProcess<kernel::Gaussian, prior::ConstantPrior>
                              training_outputs: T::InVector)
                              -> GaussianProcessBuilder<kernel::Gaussian, prior::ConstantPrior>
     {
-        GaussianProcessBuilder::<kernel::Gaussian, prior::ConstantPrior>::new(training_inputs,
-                                                                              training_outputs)
+        GaussianProcessBuilder::new(training_inputs, training_outputs)
     }
 }
 
@@ -746,7 +742,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// The fit does not modify a noise of zero, and does not change the sign of a parameter (a zero can only increase) unless [`Kernel::can_change_sign`] allows it.
     /// It finds a local optimum, which depends on the initial parameters.
     ///
-    /// Good default values for `max_iter`, `tolerance` and `max_time` are `100`, `0.01` and `chrono::Duration::seconds(3600)` (one hour).
+    /// Good default values for `max_iter`, `tolerance` and `max_time` are `100`, `0.01` and `Duration::from_secs(3600)` (one hour).
     ///
     /// Note that, if the `noise` parameter ends up unnaturally large after the fit, it is a good sign that the kernel is not adapted to the data.
     ///
