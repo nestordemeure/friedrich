@@ -91,7 +91,128 @@
 //! println!("prediction: {}", gp.predict(&vec![1.0]));
 //! ```
 //!
-//! The other functions of the trait are optional: they give a better start to the fit, a better precision or a faster computation.
+//! This is enough to get correct results. The other functions of the trait are optional:
+//!
+//! Function | Implement it to
+//! ---|---
+//! [`rescale`](Kernel::rescale), [`heuristic_fit`](Kernel::heuristic_fit) | Give a better start to the fit.
+//! [`can_change_sign`](Kernel::can_change_sign) | Fit a parameter that can be negative, such as a position.
+//! [`constant`](Kernel::constant), [`constant_gradient`](Kernel::constant_gradient) | Improve the precision with large length scales.
+//! [`kernel_batch`](Kernel::kernel_batch), [`gradient_batch`](Kernel::gradient_batch) | Speed up the computation.
+//!
+//! ### Improve the precision
+//!
+//! When the length scale is large compared with the distances, all the covariances are almost equal to the amplitude `A`.
+//! What matters is their differences, but a covariance such as `0.999999999999 A` leaves few digits for them.
+//! This happens when a smooth kernel is fitted on data that is smooth and has little noise.
+//!
+//! To keep these digits, split the kernel into a constant and a rest that is close to zero for similar inputs:
+//!
+//! - `constant` returns the constant, here `A`,
+//! - `kernel` returns the rest, here `A (exp(-d) - 1)`,
+//! - `gradient` and `constant_gradient` return the derivatives of these two parts.
+//!
+//! The covariance is the sum of the two parts. The model removes the constant with a formula that does not lose digits.
+//!
+//! ```rust
+//! # use friedrich::kernel::{distance_squared, Inputs, Kernel};
+//! # #[derive(Default)]
+//! # struct Laplacian { ls: f64, ampl: f64 }
+//! impl Kernel for Laplacian
+//! {
+//! #   fn nb_parameters(&self) -> usize { 2 }
+//! #   fn get_parameters(&self) -> Vec<f64> { vec![self.ls, self.ampl] }
+//! #   fn set_parameters(&mut self, parameters: &[f64]) { self.ls = parameters[0]; self.ampl = parameters[1]; }
+//!     fn constant(&self) -> f64
+//!     {
+//!         self.ampl
+//!     }
+//!
+//!     fn constant_gradient(&self, gradient: &mut [f64])
+//!     {
+//!         // The constant does not depend on the length scale.
+//!         gradient[0] = 0.;
+//!         gradient[1] = 1.;
+//!     }
+//!
+//!     fn kernel(&self, x: &[f64], y: &[f64]) -> f64
+//!     {
+//!         // `exp_m1` computes `exp(x) - 1` without a loss of digits.
+//!         self.ampl * (-distance_squared(x, y).sqrt() / self.ls).exp_m1()
+//!     }
+//!
+//!     fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
+//!     {
+//!         let distance = distance_squared(x, y).sqrt();
+//!         let similarity_m1 = (-distance / self.ls).exp_m1();
+//!         gradient[0] = self.ampl * (similarity_m1 + 1.) * distance / (self.ls * self.ls);
+//!         gradient[1] = similarity_m1;
+//!     }
+//! }
+//! # let (kernel, x, y) = (Laplacian { ls: 2., ampl: 3. }, [0.5], [1.5]);
+//! # assert!((kernel.constant() + kernel.kernel(&x, &y) - 3. * (-0.5f64).exp()).abs() < 1e-14);
+//! # let (mut g, mut c) = ([0.; 2], [0.; 2]);
+//! # kernel.gradient(&x, &y, &mut g);
+//! # kernel.constant_gradient(&mut c);
+//! # assert!((g[0] + c[0] - 0.75 * (-0.5f64).exp()).abs() < 1e-14 && (g[1] + c[1] - (-0.5f64).exp()).abs() < 1e-14);
+//! ```
+//!
+//! The rest must be computed without the constant: `A * (-d).exp() - A` has already lost the digits, and brings nothing.
+//! If your kernel has no such constant, do not implement these functions.
+//!
+//! ### Speed up the computation
+//!
+//! The model always computes the kernel between one input and many others.
+//! By default, `kernel_batch` calls `kernel` for each of them.
+//! Your own version can share a computation between the inputs, or use simple loops on the columns that the compiler can apply to several values at the same time.
+//!
+//! [`Inputs`] gives access to the values by [row](Inputs::row), one per input, or by [column](Inputs::column):
+//!
+//! ```rust
+//! # use friedrich::kernel::{distance_squared, Inputs, Kernel};
+//! # #[derive(Default)]
+//! # struct Laplacian { ls: f64, ampl: f64 }
+//! impl Kernel for Laplacian
+//! {
+//! #   fn nb_parameters(&self) -> usize { 2 }
+//! #   fn get_parameters(&self) -> Vec<f64> { vec![self.ls, self.ampl] }
+//! #   fn set_parameters(&mut self, parameters: &[f64]) { self.ls = parameters[0]; self.ampl = parameters[1]; }
+//! #   fn kernel(&self, x: &[f64], y: &[f64]) -> f64 { self.ampl * (-distance_squared(x, y).sqrt() / self.ls).exp() }
+//! #   fn gradient(&self, _x: &[f64], _y: &[f64], _gradient: &mut [f64]) { unimplemented!() }
+//!     fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+//!     {
+//!         // Computes all the squared distances, column by column.
+//!         covariances.fill(0.);
+//!         for (column, value) in x.iter().enumerate()
+//!         {
+//!             for (sum, other) in covariances.iter_mut().zip(inputs.column(column))
+//!             {
+//!                 *sum += (value - other) * (value - other);
+//!             }
+//!         }
+//!         // Replaces them by the covariances.
+//!         for covariance in covariances
+//!         {
+//!             *covariance = self.ampl * (-covariance.sqrt() / self.ls).exp();
+//!         }
+//!     }
+//! }
+//! # let gp = friedrich::gaussian_process::GaussianProcess::builder(vec![vec![0., 1.], vec![2., 0.]], vec![1., 2.])
+//! #     .set_kernel(Laplacian { ls: 2., ampl: 3. }).set_noise(0.1).train();
+//! # let (kernel, x) = (gp.kernel(), [0.5, 0.2]);
+//! # let expected = nalgebra::Matrix2::from_fn(|i, j| {
+//! #     let rows = [[0., 1.], [2., 0.]];
+//! #     kernel.kernel(&rows[i], &rows[j]) + if i == j { 0.01 } else { 0. }
+//! # });
+//! # let k = nalgebra::RowVector2::new(kernel.kernel(&x, &[0., 1.]), kernel.kernel(&x, &[2., 0.]));
+//! # let mean = (k * expected.try_inverse().unwrap() * nalgebra::Vector2::new(1., 2.))[0];
+//! # assert!((gp.predict(&x.to_vec()) - mean).abs() < 1e-12);
+//! ```
+//!
+//! `gradient_batch` works in the same way, its output contains the derivatives of the first parameter for all the inputs, then the ones of the second parameter.
+//!
+//! Both functions must give the same results as `kernel` and `gradient`, which are still used for single values.
+//! They only matter if the kernel takes a large part of the time: on large datasets, most of a fit is spent on the covariance matrix itself.
 //!
 //! With the `friedrich_autodiff` feature, the `autodiff` module lets you define a kernel without writing its gradient.
 //!
@@ -165,7 +286,7 @@ pub trait Kernel: Default
     /// It improves the precision of the models with a large length scale: all the covariances are then almost equal to the amplitude, and a `f64` has few digits left for their differences.
     /// For example, a kernel `A exp(-d)` can return `A` here and `A * (-d).exp_m1()` in [`Kernel::kernel`].
     ///
-    /// You must also implement [`Kernel::constant_gradient`].
+    /// You must also implement [`Kernel::constant_gradient`], see the [example](crate::kernel#improve-the-precision).
     fn constant(&self) -> f64
     {
         0.
@@ -179,7 +300,8 @@ pub trait Kernel: Default
 
     /// Optional, computes [`Kernel::kernel`] between an input and several others.
     ///
-    /// Implement it if it can be faster than one call per input.
+    /// Implement it if it can be faster than one call per input, see the [example](crate::kernel#speed-up-the-computation).
+    /// The results must be the same.
     fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
     {
         for (row, covariance) in covariances.iter_mut().enumerate()
@@ -191,7 +313,8 @@ pub trait Kernel: Default
     /// Optional, computes [`Kernel::gradient`] between an input and several others.
     /// `gradients` contains the derivatives of the first parameter for all the inputs, then the ones of the second parameter.
     ///
-    /// Implement it if it can be faster than one call per input.
+    /// Implement it if it can be faster than one call per input, see the [example](crate::kernel#speed-up-the-computation).
+    /// The results must be the same.
     fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
     {
         let nb_inputs = inputs.nrows();
