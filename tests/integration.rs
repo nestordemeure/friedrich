@@ -1427,3 +1427,78 @@ fn linear_prior_finds_exact_lines()
         }
     }
 }
+
+#[test]
+fn linear_prior_ignores_the_rounding_errors_of_linked_columns()
+{
+    use friedrich::prior::{LinearPrior, Prior};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    // The same quantity in two units, its variations are small compared to its value.
+    // The second value is `scale * first + offset`.
+    for (offset, spread, link_scale, link_offset) in
+        [(99., 0.01, -1., 100.), (1.7e9, 3600., 1. / 3600., 0.), (20., 0.1, 1.8, 32.)]
+    {
+        for seed in 0..20
+        {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let times: Vec<f64> = (0..100).map(|_| rng.random_range(-1.0..1.0)).collect();
+            let make_input = |t: f64| {
+                let x = offset + spread * t;
+                vec![x, link_scale * x + link_offset]
+            };
+            let inputs: Vec<_> = times.iter().map(|&t| make_input(t)).collect();
+            let outputs: Vec<_> = times.iter().map(|t| 10. + t + rng.random_range(-0.01..0.01)).collect();
+            let noises: Vec<_> = (0..100).map(|i| if i % 2 == 0 { 0.01 } else { 0.1 }).collect();
+            let builder = || {
+                GaussianProcess::builder(inputs.clone(), outputs.clone()).set_prior(LinearPrior::default(2))
+                                                                         .fit_prior()
+            };
+            for gp in [builder().train(), builder().set_sample_noises(&noises).train()]
+            {
+                let slopes = &gp.prior().weights;
+                assert!(slopes[0].abs() * spread < 2. && (slopes[1] * spread * link_scale).abs() < 2.,
+                        "offset {offset}, seed {seed}: {:?}",
+                        gp.prior());
+            }
+        }
+    }
+}
+
+#[test]
+fn linear_prior_keeps_the_directions_of_precise_columns()
+{
+    use friedrich::prior::{LinearPrior, Prior};
+    use nalgebra::{DMatrix, DVector};
+    // The first two columns are almost equal, the last one has large rounding errors.
+    let u = |i: usize| (i as f64 * 0.618034) % 1.;
+    let z = |i: usize| (i as f64 * 0.414214) % 1.;
+    let inputs = DMatrix::from_fn(50, 3, |i, j| match j
+    {
+        0 => u(i),
+        1 => u(i) + 1e-5 * z(i),
+        _ => 1.7e9 + 1e-3 * ((i as f64 * 0.732051) % 1.)
+    });
+    let outputs = DVector::from_fn(50, |i, _| u(i) + z(i));
+    let mut prior = LinearPrior::default(3);
+    prior.fit(&inputs, &outputs);
+    let error = (prior.prior(&inputs) - outputs).amax();
+    assert!(error < 1e-3, "{error} {prior:?}");
+}
+
+#[test]
+fn linear_prior_supports_more_columns_than_samples()
+{
+    use friedrich::prior::{LinearPrior, Prior};
+    use nalgebra::{DMatrix, DVector};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    let mut rng = StdRng::seed_from_u64(1);
+    let inputs = DMatrix::from_fn(20, 1000, |_, _| rng.random_range(-1.0..1.0));
+    let outputs = DVector::from_fn(20, |i, _| (i as f64).sin());
+    let start = std::time::Instant::now();
+    let mut prior = LinearPrior::default(1000);
+    prior.fit(&inputs, &outputs);
+    assert!((prior.prior(&inputs) - &outputs).amax() < 1e-10);
+    // The smallest weights that explain the outputs.
+    assert!(prior.weights.norm() < 1., "{}", prior.weights.norm());
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
