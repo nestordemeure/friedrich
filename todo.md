@@ -5,7 +5,7 @@ List of features and modifications considered for inclusion (from most likely to
 - Replace the builder pattern with a macro (might rely on [duang](https://crates.io/crates/duang) or something similar)
 - Improve test coverage
 
-- Replace our Jacobi decomposition (`orthogonalize_columns`, in `src/parameters/prior.rs`) with the singular value decomposition of nalgebra, once a published version includes a fix for its [wrong results](https://github.com/dimforge/nalgebra/issues/1650). Three fixes are under review: [#1651](https://github.com/dimforge/nalgebra/pull/1651), [#1638](https://github.com/dimforge/nalgebra/pull/1638) and [#1590](https://github.com/dimforge/nalgebra/pull/1590).
+- Replace our Jacobi decomposition (`orthogonalize_columns`, in `src/algebra/orthonormal.rs`) with the singular value decomposition of nalgebra, once a published version includes a fix for its [wrong results](https://github.com/dimforge/nalgebra/issues/1650). Three fixes are under review: [#1651](https://github.com/dimforge/nalgebra/pull/1651), [#1638](https://github.com/dimforge/nalgebra/pull/1638) and [#1590](https://github.com/dimforge/nalgebra/pull/1590).
 - Reduce memory usage (the fit, in particular, stores several `n²` elements matrices)
 - Store the original output vector (this might simplify some formula)
 - Simplify the kernel trait

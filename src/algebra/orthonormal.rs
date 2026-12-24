@@ -24,8 +24,7 @@ impl OrthonormalBasis
         let constant = values.column_iter().position(|column| column.amax() > 0. && is_constant(&column));
         let mut means = DVector::zeros(nb_columns);
         let mut scales = DVector::zeros(nb_columns);
-        // Ratio between singular values under which a direction only contains rounding errors.
-        let mut tolerance = 1e-12f64;
+        let mut rounding_errors = DVector::zeros(nb_columns);
         for (i, mut column) in values.column_iter_mut().enumerate()
         {
             let is_redundant = constant.is_some() && is_constant(&column);
@@ -34,19 +33,24 @@ impl OrthonormalBasis
             {
                 means[i] = column.mean();
                 column.add_scalar_mut(-means[i]);
+                // Removes the rounding error of the mean, otherwise it looks like a direction if the columns are linked.
+                let mean_error = column.mean();
+                column.add_scalar_mut(-mean_error);
             }
             let norm = column.norm();
             // Only the rounding errors of a constant column are left.
             scales[i] = if is_redundant || norm == 0. { 0. } else { 1. / norm };
             column.scale_mut(scales[i]);
-            tolerance = tolerance.max(rounding_error * scales[i]);
+            rounding_errors[i] = rounding_error * scales[i];
         }
 
         let v = orthogonalize_columns(&mut values);
         let singular_values: Vec<_> = values.column_iter().map(|column| column.norm()).collect();
         let largest = singular_values.iter().copied().fold(0., f64::max);
+        // Ignores the directions that only contain rounding errors.
+        let errors = v.abs().tr_mul(&rounding_errors);
         let mut order: Vec<_> =
-            (0..nb_columns).filter(|&i| singular_values[i] > tolerance * largest).collect();
+            (0..values.ncols()).filter(|&i| singular_values[i] > errors[i].max(1e-12 * largest)).collect();
         order.sort_by(|&i, &j| singular_values[j].total_cmp(&singular_values[i]));
         // The constant uses one of the possible directions.
         order.truncate(if constant.is_some() { nb_rows - 1 } else { nb_rows });
@@ -74,12 +78,23 @@ impl OrthonormalBasis
 /// Multiplies a matrix by a rotation `v` that makes its columns orthogonal, returns `v`.
 ///
 /// This is the [one-sided Jacobi algorithm](https://en.wikipedia.org/wiki/Singular_value_decomposition#One-sided_Jacobi_algorithm).
+/// If there are more columns than rows, the result has as many columns as rows.
+///
 /// We do not use the decomposition of nalgebra, as it can be wrong for small matrices.
 fn orthogonalize_columns(matrix: &mut DMatrix<f64>) -> DMatrix<f64>
 {
     let nb_columns = matrix.ncols();
+    if nb_columns > matrix.nrows()
+    {
+        // transpose(matrix) = q * r, thus we only need the decomposition of transpose(r), which is smaller.
+        let qr = matrix.transpose().qr();
+        *matrix = qr.r().transpose();
+        return qr.q() * orthogonalize_columns(matrix);
+    }
     let mut v = DMatrix::identity(nb_columns, nb_columns);
-    // It usually converges in less than ten iterations.
+    // A column that is smaller than this only contains rounding errors, it would never be orthogonal.
+    let negligible = (4. * f64::EPSILON).powi(2) * matrix.norm_squared();
+    // It usually converges in about ten iterations.
     for _ in 0..50
     {
         let mut is_orthogonal = true;
@@ -90,6 +105,7 @@ fn orthogonalize_columns(matrix: &mut DMatrix<f64>) -> DMatrix<f64>
                 let (norm_i, norm_j) = (matrix.column(i).norm_squared(), matrix.column(j).norm_squared());
                 let product = matrix.column(i).dot(&matrix.column(j));
                 if product.abs() <= f64::EPSILON * (norm_i * norm_j).sqrt()
+                   || norm_i.min(norm_j) <= negligible
                 {
                     continue;
                 }
