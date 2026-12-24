@@ -47,6 +47,92 @@ pub trait Prior
                                                                           _training_outputs: &SVector<SV>)
     {
     }
+
+    /// Optional, same as `fit` with a weight for each sample.
+    /// It is used if the samples have a known noise, the most precise ones then have the largest weights.
+    ///
+    /// The weights are positive, only their ratios have a meaning.
+    /// This function is called several times, as the weights also depend on the errors of the prior.
+    ///
+    /// The default implementation ignores the weights.
+    fn fit_weighted<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                                   training_inputs: &SMatrix<SM>,
+                                                                                   training_outputs: &SVector<SV>,
+                                                                                   _weights: &[f64])
+    {
+        self.fit(training_inputs, training_outputs)
+    }
+}
+
+//---------------------------------------------------------------------------------------
+// FIT
+
+/// Fits a prior, takes the noise of the samples into account if it is known.
+pub(crate) fn fit_prior<P: Prior, SM: Storage<f64, Dyn, Dyn> + Clone>(prior: &mut P,
+                                                                      training_inputs: &SMatrix<SM>,
+                                                                      training_outputs: &DVector<f64>,
+                                                                      sample_noises: Option<&DVector<f64>>)
+{
+    prior.fit(training_inputs, training_outputs);
+    let Some(sample_noises) = sample_noises.filter(|noises| noises.iter().any(|&noise| noise != noises[0]))
+    else
+    {
+        // All the samples have the same weight.
+        return;
+    };
+
+    // The error of the prior on a sample is the sum of its noise and of the signal, which is modelled by the kernel.
+    // The variance of the signal depends on the prior, and the prior depends on this variance.
+    let noise_variances = sample_noises.map(|noise| noise * noise);
+    let mut previous_variance = f64::INFINITY;
+    for _ in 0..10
+    {
+        let errors = (training_outputs - prior.prior(training_inputs)).map(|error| error * error);
+        let largest_error = errors.max();
+        if !(largest_error > 0. && errors.iter().all(|error| error.is_finite()))
+        {
+            return;
+        }
+        let variance = signal_variance(&errors, &noise_variances, largest_error);
+        if (variance - previous_variance).abs() <= 1e-3 * variance
+        {
+            return;
+        }
+        previous_variance = variance;
+
+        let smallest = variance + noise_variances.min();
+        let weights = noise_variances.map(|noise_variance| smallest / (variance + noise_variance));
+        prior.fit_weighted(training_inputs, training_outputs, weights.as_slice());
+    }
+}
+
+/// Estimates the variance of the signal such that the squared errors have the expected size:
+/// the mean of `error / (variance + noise_variance)` is one.
+fn signal_variance(errors: &DVector<f64>, noise_variances: &DVector<f64>, largest_error: f64) -> f64
+{
+    // The mean decreases with the variance and is at most one for the largest error.
+    let (mut low, mut high) = (1e-12 * largest_error, largest_error);
+    for _ in 0..50
+    {
+        let middle = (low * high).sqrt();
+        let mean = errors.zip_map(noise_variances, |error, noise| error / (middle + noise)).mean();
+        if mean > 1.
+        {
+            low = middle;
+        }
+        else
+        {
+            high = middle;
+        }
+    }
+    high
+}
+
+/// Computes a weighted mean.
+fn weighted_mean<S: Storage<f64, Dyn, U1>>(values: &SVector<S>, weights: &[f64]) -> f64
+{
+    let sum: f64 = values.iter().zip(weights).map(|(value, weight)| value * weight).sum();
+    sum / weights.iter().sum::<f64>()
 }
 
 //---------------------------------------------------------------------------------------
@@ -114,6 +200,15 @@ impl Prior for ConstantPrior
     {
         self.c = training_outputs.mean();
     }
+
+    /// Sets the prior to the weighted mean of the training outputs.
+    fn fit_weighted<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                           _training_inputs: &SMatrix<SM>,
+                                                                           training_outputs: &SVector<SV>,
+                                                                           weights: &[f64])
+    {
+        self.c = weighted_mean(training_outputs, weights);
+    }
 }
 
 //-----------------------------------------------
@@ -161,20 +256,34 @@ impl Prior for LinearPrior
                                                                           training_inputs: &SMatrix<SM>,
                                                                           training_outputs: &SVector<SV>)
     {
+        self.fit_weighted(training_inputs, training_outputs, &vec![1.; training_inputs.nrows()])
+    }
+
+    /// Performs a weighted linear fit to set the value of the prior.
+    fn fit_weighted<SM: Storage<f64, Dyn, Dyn> + Clone, SV: Storage<f64, Dyn, U1>>(&mut self,
+                                                                                   training_inputs: &SMatrix<SM>,
+                                                                                   training_outputs: &SVector<SV>,
+                                                                                   weights: &[f64])
+    {
+        // Multiplying the rows by the square roots of the weights gives an ordinary linear fit.
+        let weight_roots = DVector::from_iterator(weights.len(), weights.iter().map(|weight| weight.sqrt()));
         // Centers and scales the inputs, otherwise a slope can be lost in the rounding errors of large inputs.
         let mut inputs = training_inputs.clone_owned();
-        let means = DVector::from_iterator(inputs.ncols(), inputs.column_iter().map(|column| column.mean()));
+        let means = DVector::from_iterator(inputs.ncols(),
+                                           inputs.column_iter()
+                                                 .map(|column| weighted_mean(&column, weights)));
         let mut scales = DVector::zeros(inputs.ncols());
         for (i, mut column) in inputs.column_iter_mut().enumerate()
         {
             let is_constant = is_constant(&column);
             column.add_scalar_mut(-means[i]);
+            column.component_mul_assign(&weight_roots);
             // A constant column has no influence, only its rounding errors are left.
             scales[i] = if is_constant { 0. } else { 1. / column.norm() };
             column.scale_mut(scales[i]);
         }
 
-        let mean_output = training_outputs.mean();
+        let mean_output = weighted_mean(training_outputs, weights);
         self.weights = DVector::zeros(inputs.ncols());
         if !(mean_output.is_finite() && inputs.iter().all(|x| x.is_finite()))
         {
@@ -188,7 +297,7 @@ impl Prior for LinearPrior
             let svd = inputs.svd(true, true);
             // Ignores the directions in which the inputs do not vary.
             let epsilon = 1e-12 * svd.singular_values.max();
-            let outputs = training_outputs.add_scalar(-mean_output);
+            let outputs = training_outputs.add_scalar(-mean_output).component_mul(&weight_roots);
             let weights = svd.solve(&outputs, epsilon).expect("Linear prior fit : solve failed.");
             self.weights = weights.component_mul(&scales);
         }

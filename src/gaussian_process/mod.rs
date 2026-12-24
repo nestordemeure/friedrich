@@ -687,7 +687,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             // Gets the original data back in order to update the prior.
             let training_outputs =
                 self.training_outputs.as_vector() + self.prior.prior(&self.training_inputs.as_matrix());
-            self.prior.fit(&self.training_inputs.as_matrix(), &training_outputs);
+            prior::fit_prior(&mut self.prior,
+                             &self.training_inputs.as_matrix(),
+                             &training_outputs,
+                             self.sample_noises.as_ref());
             let training_outputs = training_outputs - self.prior.prior(&self.training_inputs.as_matrix());
             check_outputs(&training_outputs)?;
             self.training_outputs.assign(&training_outputs);

@@ -1253,3 +1253,43 @@ fn default_model_does_not_mistake_a_signal_for_noise()
         assert!(gp.noise() < 0.4, "phase {phase}: noise {}, {:?}", gp.noise(), gp.kernel());
     }
 }
+
+#[test]
+fn prior_gives_more_weight_to_the_precise_samples()
+{
+    use friedrich::prior::{ConstantPrior, LinearPrior, Prior};
+    // Half of the samples are precise, the others have a large error.
+    let inputs: Vec<_> = (0..40).map(|i| vec![0.1 * i as f64]).collect();
+    let is_precise = |i: usize| i.is_multiple_of(2);
+    let noises: Vec<_> = (0..40).map(|i| if is_precise(i) { 0.05 } else { 10. }).collect();
+    let error = |i: usize| if is_precise(i) { 0.05 * (i as f64).sin() } else { 0.5 * i as f64 };
+
+    let outputs: Vec<_> = (0..40).map(|i| 2. * inputs[i][0] - 1. + error(i)).collect();
+    let mut gp = GaussianProcess::builder(inputs.clone(), outputs).set_sample_noises(&noises)
+                                                                  .set_prior(LinearPrior::default(1))
+                                                                  .fit_prior()
+                                                                  .train();
+    assert!((gp.prior().weights[0] - 2.).abs() < 0.05, "{:?}", gp.prior());
+    assert!((gp.prior().intercept + 1.).abs() < 0.05, "{:?}", gp.prior());
+    // The weights are also used by a refit.
+    gp.add_noisy_samples(&vec![vec![4.], vec![4.1]], &vec![40., 7.2], &[20., 0.05]);
+    gp.fit_parameters(true, false, 100, 0.01, chrono::Duration::seconds(60));
+    assert!((gp.prior().weights[0] - 2.).abs() < 0.05, "{:?}", gp.prior());
+
+    let outputs: Vec<_> = (0..40).map(|i| 3. + error(i)).collect();
+    let gp = GaussianProcess::builder(inputs.clone(), outputs).set_sample_noises(&noises).fit_prior().train();
+    let prior: &ConstantPrior = gp.prior();
+    assert!((prior.c - 3.).abs() < 0.05, "{prior:?}");
+}
+
+#[test]
+fn prior_uses_all_the_samples_if_their_noise_is_small()
+{
+    // The signal is a lot larger than the noise, thus the samples are equivalent.
+    let inputs: Vec<_> = (0..40).map(|i| vec![0.1 * i as f64]).collect();
+    let outputs: Vec<_> = (0..40).map(|i| (1.7 * i as f64).sin()).collect();
+    let noises: Vec<_> = (0..40).map(|i| if i < 3 { 1e-4 } else { 1e-2 }).collect();
+    let mean = outputs.iter().sum::<f64>() / 40.;
+    let gp = GaussianProcess::builder(inputs, outputs).set_sample_noises(&noises).fit_prior().train();
+    assert!((gp.prior().c - mean).abs() < 1e-3, "{} instead of {mean}", gp.prior().c);
+}
