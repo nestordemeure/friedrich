@@ -6,8 +6,7 @@
 //! ```rust
 //! use friedrich::autodiff::{AutoDiff, AutoDiffKernel, DualNum};
 //! use friedrich::gaussian_process::GaussianProcess;
-//! use friedrich::SRowVector;
-//! use nalgebra::{storage::Storage, Dyn, U1};
+//! use friedrich::kernel::distance_squared;
 //!
 //! /// k(x,y) = exp(-||x-y|| / l)
 //! struct Laplacian
@@ -25,14 +24,9 @@
 //!
 //! impl AutoDiffKernel<1> for Laplacian
 //! {
-//!     fn evaluate<D: DualNum<Primitive = f64>, S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(
-//!         &self,
-//!         x1: &SRowVector<S1>,
-//!         x2: &SRowVector<S2>,
-//!         [ls]: [D; 1])
-//!         -> D
+//!     fn evaluate<D: DualNum<Primitive = f64>>(&self, x: &[f64], y: &[f64], [ls]: [D; 1]) -> D
 //!     {
-//!         let distance = (x1 - x2).norm();
+//!         let distance = distance_squared(x, y).sqrt();
 //!         (ls.abs().recip() * -distance).exp()
 //!     }
 //!
@@ -59,8 +53,7 @@
 //! Prefer a [`Kernel`] with a manual gradient if you have more than a few parameters.
 
 use super::kernel::Kernel;
-use crate::algebra::{SMatrix, SRowVector, SVector};
-use nalgebra::{storage::Storage, Const, Dyn, U1};
+use nalgebra::{Const, DMatrix, DVector, U1};
 use num_dual::{Derivative, DualSVec64};
 
 pub use num_dual::DualNum;
@@ -70,7 +63,7 @@ pub use num_dual::DualNum;
 /// Wrap it in [`AutoDiff`] to use it as a [`Kernel`].
 pub trait AutoDiffKernel<const N: usize>: Default
 {
-    /// Takes two equal length slices (row vector) and the parameters, returns a scalar.
+    /// Computes the covariance between two inputs from the parameters of the kernel.
     ///
     /// Use the `parameters` argument and not the parameters stored in `self`, which are not differentiated.
     ///
@@ -79,11 +72,7 @@ pub trait AutoDiffKernel<const N: usize>: Default
     ///
     /// The gradient is not finite where a function has no derivative, such as the square root of zero.
     /// It is also not finite for `x.powd(p)`, a power with a parameter as its exponent, if `x` is not strictly positive.
-    fn evaluate<D: DualNum<Primitive = f64>, S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                                                   x1: &SRowVector<S1>,
-                                                                                                   x2: &SRowVector<S2>,
-                                                                                                   parameters: [D; N])
-                                                                                                   -> D;
+    fn evaluate<D: DualNum<Primitive = f64>>(&self, x: &[f64], y: &[f64], parameters: [D; N]) -> D;
 
     /// Returns all the parameters of the kernel.
     fn get_parameters(&self) -> [f64; N];
@@ -91,16 +80,10 @@ pub trait AutoDiffKernel<const N: usize>: Default
     /// Sets all the parameters of the kernel, in the same order as `get_parameters`.
     fn set_parameters(&mut self, parameters: [f64; N]);
 
-    /// See [`Kernel::is_scalable`].
-    fn is_scalable(&self) -> bool
+    /// See [`Kernel::rescale`].
+    fn rescale(&mut self, _scale: f64) -> bool
     {
         false
-    }
-
-    /// See [`Kernel::rescale`]. You must implement it if `is_scalable` returns `true`.
-    fn rescale(&mut self, _scale: f64)
-    {
-        unimplemented!("Please implement the `rescale` function if you set `is_scalable` to true.")
     }
 
     /// See [`Kernel::can_change_sign`].
@@ -110,11 +93,7 @@ pub trait AutoDiffKernel<const N: usize>: Default
     }
 
     /// See [`Kernel::heuristic_fit`].
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            _training_inputs: &SMatrix<SM>,
-                                                                            _training_outputs: &SVector<SV>)
-    {
-    }
+    fn heuristic_fit(&mut self, _training_inputs: &DMatrix<f64>, _training_outputs: &DVector<f64>) {}
 }
 
 /// Turns an [`AutoDiffKernel`] into a [`Kernel`].
@@ -129,28 +108,17 @@ impl<K: AutoDiffKernel<N>, const N: usize> Kernel for AutoDiff<K, N>
         N
     }
 
-    fn is_scalable(&self) -> bool
-    {
-        self.0.is_scalable()
-    }
-
-    fn rescale(&mut self, scale: f64)
+    fn rescale(&mut self, scale: f64) -> bool
     {
         self.0.rescale(scale)
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        self.0.evaluate(x1, x2, self.0.get_parameters())
+        self.0.evaluate(x, y, self.0.get_parameters())
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
         let values = self.0.get_parameters();
         let parameters = std::array::from_fn(|i| {
@@ -158,8 +126,8 @@ impl<K: AutoDiffKernel<N>, const N: usize> Kernel for AutoDiff<K, N>
             derivative[i] = 1.;
             DualSVec64::<N>::new(values[i], Derivative::some(derivative))
         });
-        let result = self.0.evaluate(x1, x2, parameters);
-        result.eps.unwrap_generic(Const::<N>, U1).as_slice().to_vec()
+        let result = self.0.evaluate(x, y, parameters);
+        gradient.copy_from_slice(result.eps.unwrap_generic(Const::<N>, U1).as_slice());
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -177,9 +145,7 @@ impl<K: AutoDiffKernel<N>, const N: usize> Kernel for AutoDiff<K, N>
         self.0.can_change_sign(parameter)
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         self.0.heuristic_fit(training_inputs, training_outputs)
     }

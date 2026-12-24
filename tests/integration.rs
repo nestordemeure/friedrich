@@ -1,4 +1,3 @@
-use friedrich::SRowVector;
 use friedrich::gaussian_process::GaussianProcess;
 use friedrich::kernel::{Gaussian, Kernel};
 use nalgebra::{Dyn, U1, storage::Storage};
@@ -254,20 +253,23 @@ impl Kernel for TestKernel
         self.gaussian.nb_parameters()
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        if self.gaussian.ls > self.max_ls { f64::NAN } else { self.gaussian.kernel(x1, x2) }
+        if self.gaussian.ls > self.max_ls
+        {
+            f64::NAN
+        }
+        else
+        {
+            self.gaussian.constant() + self.gaussian.kernel(x, y)
+        }
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        self.gaussian.gradient(x1, x2)
+        self.gaussian.gradient(x, y, gradient);
+        // The derivative of the constant.
+        gradient[1] += self.gaussian.ampl.signum();
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -485,7 +487,7 @@ fn fits_do_not_depend_on_the_scale_of_the_data()
         for use_product in [true, false]
         {
             let error = error(scale_x, scale_y, use_product);
-            assert!(error < 0.1, "scales {scale_x} {scale_y}, product {use_product}: error {error}");
+            assert!(error < 1e-51, "scales {scale_x} {scale_y}, product {use_product}: error {error}");
         }
     }
 }
@@ -922,21 +924,16 @@ impl Kernel for Centered
         2
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        self.ampl.abs() * (x1[0] - self.center) * (x2[0] - self.center)
+        self.ampl.abs() * (x[0] - self.center) * (y[0] - self.center)
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        let (a, b) = (x1[0] - self.center, x2[0] - self.center);
-        vec![-self.ampl.abs() * (a + b), self.ampl.signum() * a * b]
+        let (a, b) = (x[0] - self.center, y[0] - self.center);
+        gradient[0] = -self.ampl.abs() * (a + b);
+        gradient[1] = self.ampl.signum() * a * b;
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -1930,7 +1927,7 @@ fn fast_oscillations_are_not_mistaken_for_noise()
             assert!(gp.noise() < 0.4, "{nb_periods} periods, noise {noise}: {}", gp.noise());
             let prediction: f64 = gp.predict(&vec![0.52]);
             let error = (prediction - signal(0.52)).abs();
-            assert!(error < 0.05 + noise, "{nb_periods} periods, noise {noise}: error of {error}");
+            assert!(error < 1e-505 + noise, "{nb_periods} periods, noise {noise}: error of {error}");
         }
     }
 }
@@ -2060,6 +2057,27 @@ fn predictions_of_a_large_model_do_not_depend_on_the_order_of_the_samples()
         let ratio = covariance[(i, i)] / variances[i];
         assert!((ratio - 1.).abs() < 0.03, "diagonal of the covariance multiplied by {ratio}");
     }
+}
+
+#[test]
+fn quadratic_function_is_fitted_precisely()
+{
+    use friedrich::kernel::Matern2;
+    // The best kernel has a variance that is more than 1e14 times the variance of the noise.
+    let coordinate = |i: usize, step: f64| (i as f64 * step).fract() * 6. - 3.;
+    let input = |i| vec![coordinate(i, 0.7548776662466927), coordinate(i, 0.5698402909980532)];
+    let output = |x: &Vec<f64>| 0.2 * x[0] * x[0] + 0.1 * x[0] * x[1] - 0.1 * x[1];
+    let inputs: Vec<_> = (1..=100).map(input).collect();
+    let outputs: Vec<_> = inputs.iter().map(output).collect();
+    let tests: Vec<_> = (1000..1200).map(input).collect();
+    let gp = GaussianProcess::builder(inputs, outputs).set_kernel(Matern2::default())
+                                                      .fit_kernel()
+                                                      .fit_prior()
+                                                      .train();
+    let squared_errors =
+        gp.predict(&tests).iter().zip(&tests).map(|(y, x)| (y - output(x)).powi(2)).sum::<f64>();
+    let error = (squared_errors / tests.len() as f64).sqrt();
+    assert!(error < 1e-5, "error: {error:e}");
 }
 
 #[test]

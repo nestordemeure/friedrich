@@ -13,7 +13,7 @@
 //! The exceptions are the parameters that are zero or that can change sign.
 
 use chrono::Utc;
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{DMatrix, DVector, DVectorView};
 use std::time::Duration;
 
 use super::fitted_prior::FittedPrior;
@@ -22,10 +22,14 @@ use crate::algebra::{inverse_cholesky, output_variance, CholeskyError, Orthonorm
 use crate::parameters::{kernel::Kernel, prior::Prior};
 
 /// Smallest variance of the noise that the fit can use, as a fraction of the largest variance of the kernel.
+/// The constant of the kernel does not count if it is removed from the covariance matrix.
 ///
 /// The rounding errors of the covariance are proportional to the variance of the kernel, they must stay small compared to the noise.
 /// Without this minimum, the likelihood can increase forever: with a large length scale and a huge amplitude, a smooth kernel becomes a polynomial.
 const MINIMUM_NOISE_RATIO: f64 = 1e-12;
+
+/// Same as `MINIMUM_NOISE_RATIO`, as a fraction of the constant of the kernel.
+const MINIMUM_CONSTANT_RATIO: f64 = 1e-22;
 
 /// Computes the step that maximizes a quadratic approximation of the likelihood, reduced by a damping.
 /// Returns an error if a value is not finite.
@@ -100,15 +104,14 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         // The constant of the kernel is handled separately, its sums would have large rounding errors.
         // formula, with 1 a vector full of ones: transpose(1) * alpha = transpose(l^-1 * 1) * (l^-1 * output)
-        let has_constant = self.reduction().nb_steps() > 0;
-        let ones = DVector::from_element(alpha.nrows(), 1.);
-        let mut whitened_ones = self.solve_l(&ones);
+        let mut whitened_ones = self.solve_l(&DVector::from_element(alpha.nrows(), 1.));
         if let Some(q) = &q
         {
             whitened_ones -= q * q.tr_mul(&whitened_ones);
         }
         let sum_alpha = whitened_ones.dot(&self.solve_l(&self.training_outputs.as_vector()));
         let sum_inverse = whitened_ones.norm_squared();
+
         // Derivative of each parameter for its step.
         let mut scales: Vec<_> =
             parameters.iter()
@@ -119,41 +122,35 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         // We only store dp_i * alpha and trace(K^-1 * dp_i), as the dp_i matrices would use a lot of memory.
         let mut products = DMatrix::<f64>::zeros(alpha.nrows(), parameters.len());
         let mut traces = DVector::<f64>::zeros(parameters.len());
-        let inputs = self.training_inputs.as_matrix();
-        for (col, x) in inputs.row_iter().enumerate()
+        let inputs = self.training_inputs.as_inputs();
+        let (nb_inputs, nb_kernel_parameters) = (inputs.nrows(), self.kernel.nb_parameters());
+        let mut gradients = vec![0.; nb_inputs * nb_kernel_parameters];
+        for col in 0..nb_inputs
         {
-            for (row, y) in inputs.row_iter().enumerate().skip(col)
+            // The matrices are symmetric, we only compute their lower triangular part.
+            let nb_rows = nb_inputs - col;
+            let gradients = &mut gradients[..nb_rows * nb_kernel_parameters];
+            self.kernel.gradient_batch(inputs.row(col), &inputs.skip(col), gradients);
+            let cov_inv_below = cov_inv.view((col + 1, col), (nb_rows - 1, 1));
+            let alpha_below = alpha.rows(col + 1, nb_rows - 1);
+            for (p, gradients) in gradients.chunks_exact(nb_rows).enumerate()
             {
-                let gradients = if has_constant
-                {
-                    self.kernel.gradient_without_constant(&x, &y)
-                }
-                else
-                {
-                    self.kernel.gradient(&x, &y)
-                };
-                for (p, gradient) in gradients.into_iter().enumerate()
-                {
-                    let gradient = gradient * scales[p];
-                    products[(row, p)] += gradient * alpha[col];
-                    traces[p] += gradient * cov_inv[(row, col)];
-                    if row != col
-                    {
-                        // This coefficient is present two times, as the matrix is symmetric.
-                        products[(col, p)] += gradient * alpha[row];
-                        traces[p] += gradient * cov_inv[(row, col)];
-                    }
-                }
+                let below = DVectorView::from_slice(&gradients[1..], nb_rows - 1);
+                let diagonal = gradients[0];
+                products[(col, p)] += scales[p] * (diagonal * alpha[col] + below.dot(&alpha_below));
+                products.column_mut(p)
+                        .rows_mut(col + 1, nb_rows - 1)
+                        .axpy(scales[p] * alpha[col], &below, 1.);
+                // The coefficients that are not on the diagonal are present two times.
+                traces[p] += scales[p] * (diagonal * cov_inv[(col, col)] + 2. * below.dot(&cov_inv_below));
             }
         }
-
-        if has_constant
+        let mut constant_gradient = vec![0.; nb_kernel_parameters];
+        self.kernel.constant_gradient(&mut constant_gradient);
+        for (p, gradient) in constant_gradient.into_iter().enumerate()
         {
-            for (p, gradient) in self.kernel.constant_gradient().into_iter().enumerate()
-            {
-                products.column_mut(p).add_scalar_mut(gradient * scales[p] * sum_alpha);
-                traces[p] += gradient * scales[p] * sum_inverse;
-            }
+            products.column_mut(p).add_scalar_mut(gradient * scales[p] * sum_alpha);
+            traces[p] += gradient * scales[p] * sum_inverse;
         }
 
         // gradient(K, log(noise)) = 2*noise²*Id
@@ -166,17 +163,17 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let is_noise_minimal = self.noise > 0. && self.noise <= 1.0001 * self.minimum_noise();
         if is_noise_minimal && products.column(noise_index).dot(&alpha) < traces[noise_index]
         {
-            // gradient(K, p) = dp + ratio * gradient(largest variance, p) * Id
-            for (p, gradient) in self.largest_variance_gradient().into_iter().enumerate()
+            // gradient(K, p) = dp + gradient(minimum noise², p) * Id
+            for (p, gradient) in self.minimum_noise_gradient().into_iter().enumerate()
             {
-                let gradient = MINIMUM_NOISE_RATIO * gradient * scales[p];
+                let gradient = gradient * scales[p];
                 products.column_mut(p).axpy(gradient, &alpha, 1.);
                 traces[p] += gradient * cov_inv.trace();
             }
             products.column_mut(noise_index).fill(0.);
             traces[noise_index] = 0.;
-            // The next noise is then the minimum for the new kernel.
-            scales[noise_index] = f64::MIN_POSITIVE;
+            // The next noise is then the minimum for the new kernel, its square must not be zero.
+            scales[noise_index] = 1e-100;
         }
 
         let mut gradient = (products.tr_mul(&alpha) - traces) / 2.;
@@ -235,48 +232,65 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         noise_variance * alpha.norm_squared() <= 1.5 * outputs.dot(&alpha)
     }
 
-    /// Returns the largest variance of the kernel on the training inputs, and the index of the input.
-    /// If the kernel has a constant, this is half of the variance of the difference with the first input.
+    /// Returns the largest variance that is left by the reduction on the training inputs, and the index of the input.
+    /// If a step is done, we use half of the variance of the difference with the first input.
     fn largest_variance(&self) -> (f64, usize)
     {
-        let inputs = self.training_inputs.as_matrix();
-        let covariance =
-            |i: usize, j: usize| self.kernel.kernel_without_constant(&inputs.row(i), &inputs.row(j));
-        let has_constant = self.reduction().nb_steps() > 0;
-        let own = covariance(0, 0);
-        let variances = (0..inputs.nrows()).map(|i| {
-                                               let variance = if has_constant
-                                               {
-                                                   (covariance(i, i) + own) / 2. - covariance(0, i)
-                                               }
-                                               else
-                                               {
-                                                   covariance(i, i)
-                                               };
-                                               (variance, i)
-                                           });
-        variances.max_by(|a, b| a.0.total_cmp(&b.0)).expect("The training requires at least one sample.")
-    }
-
-    /// Returns the gradient of `largest_variance`.
-    fn largest_variance_gradient(&self) -> Vec<f64>
-    {
-        let (_, i) = self.largest_variance();
-        let inputs = self.training_inputs.as_matrix();
-        let gradient =
-            |i: usize, j: usize| self.kernel.gradient_without_constant(&inputs.row(i), &inputs.row(j));
-        let own = gradient(i, i);
-        if self.reduction().nb_steps() == 0
+        let inputs = self.training_inputs.as_inputs();
+        let own_variance = |i: usize| self.kernel.kernel(inputs.row(i), inputs.row(i));
+        let mut variances: Vec<_> = (0..inputs.nrows()).map(own_variance).collect();
+        if self.reduction().nb_steps() > 0
         {
-            return own;
+            let reference_variance = variances[0];
+            let mut covariances = vec![0.; inputs.nrows()];
+            self.kernel.kernel_batch(inputs.row(0), &inputs, &mut covariances);
+            for (variance, covariance) in variances.iter_mut().zip(covariances)
+            {
+                *variance = (*variance + reference_variance) / 2. - covariance;
+            }
         }
-        own.iter().zip(gradient(0, 0)).zip(gradient(0, i)).map(|((a, b), c)| (a + b) / 2. - c).collect()
+        else
+        {
+            variances.iter_mut().for_each(|variance| *variance += self.kernel.constant());
+        }
+        let largest = variances.into_iter().enumerate().max_by(|a, b| a.1.total_cmp(&b.1));
+        let (index, variance) = largest.expect("The training requires at least one sample.");
+        (variance, index)
     }
 
     /// Returns the smallest noise that the fit can use with the current kernel.
     pub(super) fn minimum_noise(&self) -> f64
     {
-        (MINIMUM_NOISE_RATIO * self.largest_variance().0).sqrt()
+        let (variance, _) = self.largest_variance();
+        (MINIMUM_NOISE_RATIO * variance).max(MINIMUM_CONSTANT_RATIO * self.kernel.constant()).sqrt()
+    }
+
+    /// Returns the gradient of the square of `minimum_noise`.
+    fn minimum_noise_gradient(&self) -> Vec<f64>
+    {
+        let mut constant_gradient = vec![0.; self.kernel.nb_parameters()];
+        self.kernel.constant_gradient(&mut constant_gradient);
+        let (variance, index) = self.largest_variance();
+        if MINIMUM_CONSTANT_RATIO * self.kernel.constant() > MINIMUM_NOISE_RATIO * variance
+        {
+            return constant_gradient.into_iter().map(|g| MINIMUM_CONSTANT_RATIO * g).collect();
+        }
+
+        let inputs = self.training_inputs.as_inputs();
+        let gradient = |i: usize, j: usize| {
+            let mut gradient = vec![0.; self.kernel.nb_parameters()];
+            self.kernel.gradient(inputs.row(i), inputs.row(j), &mut gradient);
+            DVector::from_vec(gradient)
+        };
+        let variance_gradient = if self.reduction().nb_steps() > 0
+        {
+            (gradient(index, index) + gradient(0, 0)) / 2. - gradient(0, index)
+        }
+        else
+        {
+            gradient(index, index) + DVector::from_vec(constant_gradient)
+        };
+        variance_gradient.iter().map(|g| MINIMUM_NOISE_RATIO * g).collect()
     }
 
     /// Switches to new parameters, the last one is the noise, if they improve the likelihood.
@@ -326,7 +340,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     fn rescale_covariance(&mut self, basis: Option<&OrthonormalBasis>, likelihood: f64) -> f64
     {
         // A known noise must not be rescaled.
-        if !self.kernel.is_scalable() || self.sample_noises.is_some()
+        if self.sample_noises.is_some()
         {
             return likelihood;
         }
@@ -347,7 +361,10 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         }
 
         let previous_parameters = self.kernel.get_parameters();
-        self.kernel.rescale(scale);
+        if !self.kernel.rescale(scale)
+        {
+            return likelihood;
+        }
         let mut new_parameters = self.get_all_parameters();
         self.kernel.set_parameters(&previous_parameters);
         // The scale applies to the variance, the noise is a standard deviation.

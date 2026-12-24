@@ -7,7 +7,7 @@ mod orthonormal;
 mod reduction;
 #[cfg(feature = "friedrich_serde")]
 pub mod serialization;
-pub use extendable_matrix::{EMatrix, EVector};
+pub use extendable_matrix::{EMatrix, EVector, Inputs};
 pub use orthonormal::OrthonormalBasis;
 pub use reduction::Reduction;
 
@@ -22,11 +22,6 @@ use nalgebra::{storage::Storage, Cholesky, DMatrix, DVector, Dyn, Matrix, ViewSt
 ///
 /// `S: Storage<f64, Dyn, Dyn>`
 pub type SMatrix<S> = Matrix<f64, Dyn, Dyn, S>;
-
-/// Row vector with an arbitrary storage.
-///
-/// `S: Storage<f64, U1, Dyn>`
-pub type SRowVector<S> = Matrix<f64, U1, Dyn, S>;
 
 /// Vector with an arbitrary storage.
 ///
@@ -108,36 +103,20 @@ pub fn output_variance<S: Storage<f64, Dyn, U1>>(outputs: &SVector<S>) -> f64
     if is_constant(outputs) { 0. } else { outputs.variance() }
 }
 
-/// Computes a covariance matrix using a given kernel and two matrices.
-/// The output has one row per row in m1 and one column per row in m2.
-pub fn make_covariance_matrix<S1: Storage<f64, Dyn, Dyn>, S2: Storage<f64, Dyn, Dyn>, K: Kernel>(
-    m1: &SMatrix<S1>,
-    m2: &SMatrix<S2>,
-    kernel: &K)
-    -> DMatrix<f64>
-{
-    DMatrix::<f64>::from_fn(m1.nrows(), m2.nrows(), |r, c| {
-        let x = m1.row(r);
-        let y = m2.row(c);
-        kernel.kernel(&x, &y)
-    })
-}
-
 /// Computes the Cholesky decomposition of the covariance matrix of some inputs.
 /// Adds the variance of the noise of each row to the diagonal.
 /// Relies on the fact that only the lower triangular part of the matrix is needed for the decomposition.
 ///
 /// If the matrix is numerically singular, a small jitter is added to its diagonal.
-pub fn make_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(
-    inputs: &SMatrix<S>,
-    kernel: &K,
-    noise_variance: impl Fn(usize) -> f64)
-    -> Result<Cholesky<f64, Dyn>, CholeskyError>
+pub fn make_cholesky_cov_matrix<K: Kernel>(inputs: Inputs,
+                                           kernel: &K,
+                                           noise_variance: impl Fn(usize) -> f64)
+                                           -> Result<Cholesky<f64, Dyn>, CholeskyError>
 {
     let nb_inputs = inputs.nrows();
     let reduction = Reduction::new(kernel, inputs, noise_variance(0));
     let start = reduction.nb_steps();
-    let (mut covariance, first_row) = reduction.symmetric(&inputs.rows(start, nb_inputs - start));
+    let (mut covariance, first_row) = reduction.symmetric(inputs.skip(start));
     for i in 0..nb_inputs - start
     {
         covariance[(i, i)] += noise_variance(start + i);
@@ -274,14 +253,14 @@ fn inverse_lower_triangular(l: &DMatrix<f64>) -> DMatrix<f64>
 
 /// Adds rows to a covariance matrix by extending its Cholesky decomposition.
 /// This is a O(n²*c) operation where n is the number of rows of the covariance matrix and c the number of new rows.
-/// `all_inputs` is a matrix with one row per input, the last rows are the ones that are not in the decomposition.
+/// `all_inputs` contains the inputs, the last ones are the ones that are not in the decomposition.
 ///
 /// Returns `None` if the update is numerically unstable, the decomposition must then be computed from scratch.
-pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(cholesky: &Cholesky<f64, Dyn>,
-                                                                          all_inputs: &SMatrix<S>,
-                                                                          kernel: &K,
-                                                                          noise_variance: impl Fn(usize) -> f64)
-                                                                          -> Option<Cholesky<f64, Dyn>>
+pub fn add_rows_cholesky_cov_matrix<K: Kernel>(cholesky: &Cholesky<f64, Dyn>,
+                                               all_inputs: Inputs,
+                                               kernel: &K,
+                                               noise_variance: impl Fn(usize) -> f64)
+                                               -> Option<Cholesky<f64, Dyn>>
 {
     // formula, for a matrix split in old and new rows :
     // l = [[l_old, 0], [transpose(x), l_new]]
@@ -291,17 +270,17 @@ pub fn add_rows_cholesky_cov_matrix<S: Storage<f64, Dyn, Dyn>, K: Kernel>(choles
     let nb_inputs = all_inputs.nrows();
     let nb_old = l_old.nrows();
     let nb_new = nb_inputs - nb_old;
-    let new_inputs = all_inputs.rows(nb_old, nb_new);
+    let new_inputs = all_inputs.skip(nb_old);
 
     let reduction = Reduction::new(kernel, all_inputs, noise_variance(0));
     let start = reduction.nb_steps();
-    let mut x = reduction.covariance(&all_inputs.rows(0, nb_old), &new_inputs);
+    let mut x = reduction.covariance(all_inputs.take(nb_old), new_inputs);
     if !reduction.solve(l_old, &mut x)
     {
         return None;
     }
 
-    let (mut covariance, _) = reduction.symmetric(&new_inputs);
+    let (mut covariance, _) = reduction.symmetric(new_inputs);
     covariance.fill_upper_triangle_with_lower_triangle();
     for i in 0..nb_new
     {

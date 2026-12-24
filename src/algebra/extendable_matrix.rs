@@ -13,12 +13,98 @@ use nalgebra::{storage::Storage, Dyn, U1};
 /// A matrix that can grow to add additional rows efficiently.
 #[derive(Clone)]
 #[cfg_attr(feature = "friedrich_serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "friedrich_serde", serde(from = "SavedMatrix"))]
 pub struct EMatrix
 {
-    #[cfg_attr(feature = "friedrich_serde",
-               serde(deserialize_with = "crate::algebra::serialization::deserialize_matrix"))]
+    data: DMatrix<f64>,
+    nrows: usize,
+    /// Same values, row by row.
+    #[cfg_attr(feature = "friedrich_serde", serde(skip_serializing))]
+    rows: Vec<f64>
+}
+
+/// The fields of an `EMatrix`, as they are stored in a file.
+#[cfg(feature = "friedrich_serde")]
+#[derive(serde::Deserialize)]
+struct SavedMatrix
+{
+    #[serde(deserialize_with = "crate::algebra::serialization::deserialize_matrix")]
     data: DMatrix<f64>,
     nrows: usize
+}
+
+#[cfg(feature = "friedrich_serde")]
+impl From<SavedMatrix> for EMatrix
+{
+    fn from(SavedMatrix { data, nrows }: SavedMatrix) -> Self
+    {
+        // The number of rows can be wrong in a corrupted file, see `is_valid`.
+        let rows = data.rows(0, nrows.min(data.nrows())).transpose().as_slice().to_vec();
+        EMatrix { data, nrows, rows }
+    }
+}
+
+/// Some inputs, one per row.
+#[derive(Clone, Copy, Debug)]
+pub struct Inputs<'a>
+{
+    /// Values column by column, `stride` is the distance between two columns.
+    columns: &'a [f64],
+    stride: usize,
+    /// Values row by row.
+    rows: &'a [f64],
+    /// Index of the first row.
+    start: usize,
+    end: usize,
+    ncols: usize
+}
+
+impl<'a> Inputs<'a>
+{
+    /// Returns the number of inputs.
+    pub fn nrows(&self) -> usize
+    {
+        self.end - self.start
+    }
+
+    /// Returns the number of columns.
+    pub fn ncols(&self) -> usize
+    {
+        self.ncols
+    }
+
+    /// Returns an input.
+    pub fn row(&self, row: usize) -> &'a [f64]
+    {
+        let start = (self.start + row) * self.ncols;
+        &self.rows[start..start + self.ncols]
+    }
+
+    /// Returns the values of a column for all the inputs.
+    pub fn column(&self, column: usize) -> &'a [f64]
+    {
+        &self.columns[column * self.stride + self.start..column * self.stride + self.end]
+    }
+
+    /// Returns the inputs without the first ones.
+    pub(crate) fn skip(self, nrows: usize) -> Self
+    {
+        Inputs { start: self.start + nrows, ..self }
+    }
+
+    /// Returns the first inputs.
+    pub(crate) fn take(self, nrows: usize) -> Self
+    {
+        Inputs { end: self.start + nrows, ..self }
+    }
+
+    /// Copies some of the columns.
+    pub(crate) fn select_columns(&self, columns: &[usize]) -> DMatrix<f64>
+    {
+        DMatrix::from_iterator(self.nrows(),
+                               columns.len(),
+                               columns.iter().flat_map(|&column| self.column(column).iter().copied()))
+    }
 }
 
 impl EMatrix
@@ -26,7 +112,8 @@ impl EMatrix
     pub fn new(data: DMatrix<f64>) -> Self
     {
         let nrows = data.nrows();
-        EMatrix { data, nrows }
+        let rows = data.transpose().as_slice().to_vec();
+        EMatrix { data, nrows, rows }
     }
 
     /// Adds rows to the matrix.
@@ -49,6 +136,18 @@ impl EMatrix
         // Add rows below data.
         self.data.index_mut((self.nrows..required_size, ..)).copy_from(rows);
         self.nrows += rows.nrows();
+        self.rows.extend(rows.transpose().iter());
+    }
+
+    /// Returns the rows, in the format used by the kernels.
+    pub fn as_inputs(&self) -> Inputs<'_>
+    {
+        Inputs { columns: self.data.as_slice(),
+                 stride: self.data.nrows(),
+                 rows: &self.rows,
+                 start: 0,
+                 end: self.nrows,
+                 ncols: self.data.ncols() }
     }
 
     /// Returns a slice to the data inside the extendable matrix.
@@ -61,6 +160,7 @@ impl EMatrix
     pub fn truncate(&mut self, nrows: usize)
     {
         self.nrows = self.nrows.min(nrows);
+        self.rows.truncate(self.nrows * self.data.ncols());
     }
 
     /// Returns false if there are more rows than what is stored, which can happen in a corrupted file.

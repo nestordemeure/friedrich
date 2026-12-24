@@ -253,7 +253,8 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
                 let variance = output_variance(outputs);
                 // Identical outputs give no information, uses the amplitude of the kernel to keep a noise that can be fitted.
                 let first_input = self.training_inputs.row_iter().next();
-                let amplitude = || first_input.map_or(0., |x| self.kernel.kernel(&x, &x).abs());
+                let variance_of = |x: &[f64]| self.kernel.constant() + self.kernel.kernel(x, x);
+                let amplitude = || first_input.map_or(0., |x| variance_of(x.transpose().as_slice()).abs());
                 0.1 * if variance == 0. { amplitude() } else { variance }.sqrt()
             }
         };

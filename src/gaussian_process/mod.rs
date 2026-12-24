@@ -263,7 +263,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let training_inputs = EMatrix::new(training_inputs);
         let training_outputs = EVector::new(training_outputs);
         // computes cholesky decomposition
-        let covmat_cholesky = make_cholesky_cov_matrix(&training_inputs.as_matrix(), &kernel, |i| {
+        let covmat_cholesky = make_cholesky_cov_matrix(training_inputs.as_inputs(), &kernel, |i| {
             noise_variance(noise, &sample_noises, i)
         })?;
         Ok(GaussianProcess { prior,
@@ -504,7 +504,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         }
         // add new rows to cholesky matrix
         let cholesky = add_rows_cholesky_cov_matrix(&self.covmat_cholesky,
-                                                    &self.training_inputs.as_matrix(),
+                                                    self.training_inputs.as_inputs(),
                                                     &self.kernel,
                                                     |i| noise_variance(self.noise, &self.sample_noises, i));
         let result = cholesky.map_or_else(|| self.make_cholesky(), Ok)
@@ -564,11 +564,18 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     fn reduction(&self) -> Reduction<'_, KernelType>
     {
         Reduction::new(&self.kernel,
-                       &self.training_inputs.as_matrix(),
+                       self.training_inputs.as_inputs(),
                        noise_variance(self.noise, &self.sample_noises, 0))
     }
 
-    /// Computes `l^-1 * cov(train,input)` from the output of `Reduction::covariance`.
+    /// Computes the covariance between the training samples and some inputs, see `Reduction::covariance`.
+    fn covariance_with_training(&self, inputs: &DMatrix<f64>) -> DMatrix<f64>
+    {
+        let inputs = EMatrix::new(inputs.clone());
+        self.reduction().covariance(self.training_inputs.as_inputs(), inputs.as_inputs())
+    }
+
+    /// Computes `l^-1 * cov(train,input)` from the output of `covariance_with_training`.
     fn solve_covariance(&self, mut covariance: DMatrix<f64>) -> DMatrix<f64>
     {
         assert!(self.reduction().solve(self.covmat_cholesky.l_dirty(), &mut covariance),
@@ -581,7 +588,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     fn covariance_from_kl(&self, inputs: &DMatrix<f64>, kl: &DMatrix<f64>) -> (DMatrix<f64>, DVector<f64>)
     {
         let reduction = self.reduction();
-        let (mut covariance, _) = reduction.symmetric(inputs);
+        let (mut covariance, _) = reduction.symmetric(EMatrix::new(inputs.clone()).as_inputs());
         covariance.fill_upper_triangle_with_lower_triangle();
         let variances = covariance.diagonal();
         let start = reduction.nb_steps();
@@ -612,7 +619,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
         let inputs = self.convert_inputs(inputs);
 
-        let cov_train_inputs = self.reduction().covariance(&self.training_inputs.as_matrix(), &inputs);
+        let cov_train_inputs = self.covariance_with_training(&inputs);
 
         T::from_dvector(&self.mean_from_covariance(&inputs, &cov_train_inputs))
     }
@@ -629,7 +636,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let inputs = self.convert_inputs(inputs);
 
         // compute the covariances
-        let cov_train_inputs = self.reduction().covariance(&self.training_inputs.as_matrix(), &inputs);
+        let cov_train_inputs = self.covariance_with_training(&inputs);
 
         // solve linear system
         let kl = self.solve_covariance(cov_train_inputs.clone());
@@ -642,7 +649,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         let reduction = self.reduction();
         let start = reduction.nb_steps();
-        let own_variances = reduction.variances(inputs);
+        let own_variances = reduction.variances(EMatrix::new(inputs.clone()).as_inputs());
         let rest = kl.rows(start, kl.nrows() - start);
         let variances = own_variances.iter()
                                      .zip(rest.column_iter())
@@ -688,7 +695,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         let inputs = self.convert_inputs(inputs);
 
-        let cov_train_inputs = self.reduction().covariance(&self.training_inputs.as_matrix(), &inputs);
+        let cov_train_inputs = self.covariance_with_training(&inputs);
         let kl = self.solve_covariance(cov_train_inputs.clone());
 
         let mean = T::from_dvector(&self.mean_from_covariance(&inputs, &cov_train_inputs));
@@ -706,7 +713,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let inputs = self.convert_inputs(inputs);
 
         // compute the covariances
-        let cov_train_inputs = self.reduction().covariance(&self.training_inputs.as_matrix(), &inputs);
+        let cov_train_inputs = self.covariance_with_training(&inputs);
 
         // solve linear system
         let kl = self.solve_covariance(cov_train_inputs.clone());
@@ -741,7 +748,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     {
         let inputs = self.convert_inputs(inputs);
 
-        let cov_train_inputs = self.reduction().covariance(&self.training_inputs.as_matrix(), &inputs);
+        let cov_train_inputs = self.covariance_with_training(&inputs);
         let kl = self.solve_covariance(cov_train_inputs.clone());
 
         // cov_inputs_inputs - (kl.transpose() * kl)
@@ -873,8 +880,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         if smallest_pivot <= 100. * self.minimum_noise()
         {
             // formula: residuals = output - cov(train,train) * weights
-            let inputs = self.training_inputs.as_matrix();
-            let (covariance, _) = reduction.symmetric(&inputs.rows(start, size));
+            let (covariance, _) = reduction.symmetric(self.training_inputs.as_inputs().skip(start));
             let mut residuals: Vec<Dot2<f64>> =
                 outputs_rest.iter().map(|&output| Dot2::from(output)).collect();
             for col in 0..size
@@ -921,7 +927,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
     /// Computes the Cholesky decomposition from the current parameters.
     fn make_cholesky(&self) -> Result<Cholesky<f64, Dyn>, CholeskyError>
     {
-        make_cholesky_cov_matrix(&self.training_inputs.as_matrix(), &self.kernel, |i| {
+        make_cholesky_cov_matrix(self.training_inputs.as_inputs(), &self.kernel, |i| {
             noise_variance(self.noise, &self.sample_noises, i)
         })
     }

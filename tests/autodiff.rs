@@ -1,21 +1,15 @@
-use friedrich::SRowVector;
 use friedrich::autodiff::{AutoDiff, AutoDiffKernel, DualNum};
 use friedrich::gaussian_process::GaussianProcess;
-use friedrich::kernel::{Kernel, KernelArith, Matern2, RationalQuadratic};
-use nalgebra::{Dyn, RowDVector, U1, storage::Storage};
+use friedrich::kernel::{Kernel, KernelArith, Matern2, RationalQuadratic, distance_squared};
 
 #[derive(Default)]
 struct AutoMatern2(Matern2);
 
 impl AutoDiffKernel<2> for AutoMatern2
 {
-    fn evaluate<D: DualNum<Primitive = f64>, S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                                                   x1: &SRowVector<S1>,
-                                                                                                   x2: &SRowVector<S2>,
-                                                                                                   [ls, ampl]: [D; 2])
-                                                                                                   -> D
+    fn evaluate<D: DualNum<Primitive = f64>>(&self, x: &[f64], y: &[f64], [ls, ampl]: [D; 2]) -> D
     {
-        let x = ls.abs().recip() * (5f64.sqrt() * (x1 - x2).norm());
+        let x = ls.abs().recip() * (5f64.sqrt() * distance_squared(x, y).sqrt());
         ampl.abs() * (x.clone() * x.clone() / 3. + x.clone() + 1.) * (-x).exp()
     }
 
@@ -29,12 +23,7 @@ impl AutoDiffKernel<2> for AutoMatern2
         self.0 = Matern2::new(ls, ampl);
     }
 
-    fn is_scalable(&self) -> bool
-    {
-        true
-    }
-
-    fn rescale(&mut self, scale: f64)
+    fn rescale(&mut self, scale: f64) -> bool
     {
         self.0.rescale(scale)
     }
@@ -46,13 +35,9 @@ struct AutoRationalQuadratic(RationalQuadratic);
 
 impl AutoDiffKernel<3> for AutoRationalQuadratic
 {
-    fn evaluate<D: DualNum<Primitive = f64>, S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                                                   x1: &SRowVector<S1>,
-                                                                                                   x2: &SRowVector<S2>,
-                                                                                                   [alpha, ls, ampl]: [D; 3])
-                                                                                                   -> D
+    fn evaluate<D: DualNum<Primitive = f64>>(&self, x: &[f64], y: &[f64], [alpha, ls, ampl]: [D; 3]) -> D
     {
-        let x = (alpha.clone() * ls.clone() * ls * 2.).recip() * (x1 - x2).norm_squared();
+        let x = (alpha.clone() * ls.clone() * ls * 2.).recip() * distance_squared(x, y);
         ampl.abs() * (x + 1.).powd(-alpha)
     }
 
@@ -66,27 +51,34 @@ impl AutoDiffKernel<3> for AutoRationalQuadratic
         self.0 = RationalQuadratic::new(alpha, ls, ampl);
     }
 
-    fn is_scalable(&self) -> bool
-    {
-        true
-    }
-
-    fn rescale(&mut self, scale: f64)
+    fn rescale(&mut self, scale: f64) -> bool
     {
         self.0.rescale(scale)
     }
+}
+
+/// Computes a covariance and its gradient.
+fn evaluate<K: Kernel>(kernel: &K, x: &[f64], y: &[f64]) -> (f64, Vec<f64>)
+{
+    let (mut gradient, mut constant_gradient) =
+        (vec![0.; kernel.nb_parameters()], vec![0.; kernel.nb_parameters()]);
+    kernel.gradient(x, y, &mut gradient);
+    kernel.constant_gradient(&mut constant_gradient);
+    let gradient = gradient.iter().zip(constant_gradient).map(|(g, c)| g + c).collect();
+    (kernel.constant() + kernel.kernel(x, y), gradient)
 }
 
 /// Checks the values, the gradients and the result of a fit.
 fn check_same<A: Kernel, B: Kernel>(expected: A, kernel: B)
 {
     assert_eq!(kernel.nb_parameters(), expected.nb_parameters());
-    let x1 = RowDVector::from_vec(vec![0.5, 1.0]);
+    let x1 = [0.5, 1.0];
     for offset in [0.0, 0.5, 2.0]
     {
-        let x2 = RowDVector::from_vec(vec![0.5 + offset, 1.0]);
-        assert!((kernel.kernel(&x1, &x2) - expected.kernel(&x1, &x2)).abs() < 1e-12);
-        let (gradient, expected_gradient) = (kernel.gradient(&x1, &x2), expected.gradient(&x1, &x2));
+        let x2 = [0.5 + offset, 1.0];
+        let ((value, gradient), (expected_value, expected_gradient)) =
+            (evaluate(&kernel, &x1, &x2), evaluate(&expected, &x1, &x2));
+        assert!((value - expected_value).abs() < 1e-12);
         assert_eq!(gradient.len(), expected_gradient.len());
         for (g, e) in gradient.iter().zip(&expected_gradient)
         {

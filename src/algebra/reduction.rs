@@ -1,21 +1,21 @@
-use super::{SMatrix, make_covariance_matrix};
+use super::Inputs;
 use crate::parameters::kernel::Kernel;
-use nalgebra::{DMatrix, DMatrixViewMut, DVector, RowDVector, storage::Storage, Dyn};
+use nalgebra::{DMatrix, DMatrixViewMut, DVector, RowDVector};
 
 /// First step of the Cholesky decomposition of the training covariance, computed without its rounding errors.
 ///
-/// With a large length scale, all the covariances are almost equal to a constant.
+/// With a large length scale, all the covariances are almost equal to the constant of the kernel.
 /// The first step of the decomposition removes this constant, but the digits that matter were already lost.
-/// Thus we compute the result of this step from the rest of the kernel, once its constant is removed.
+/// Thus we compute the result of this step from the kernel without its constant.
 ///
 /// The first training sample is the reference: what is left is the covariance once this sample is known.
-/// Nothing is removed from the kernels that do not have a constant.
+/// Nothing is removed if the kernel does not have a constant or if the reference does not have a noise.
 pub struct Reduction<'a, K: Kernel>
 {
     kernel: &'a K,
     /// Constant of the kernel, zero if nothing is removed.
     constant: f64,
-    reference: RowDVector<f64>,
+    reference: &'a [f64],
     /// Variance of the output of the reference, without the constant.
     rest: f64,
     /// Variance of the output of the reference.
@@ -25,16 +25,14 @@ pub struct Reduction<'a, K: Kernel>
 impl<'a, K: Kernel> Reduction<'a, K>
 {
     /// `noise_variance` is the variance of the noise of the first training sample.
-    pub fn new<S: Storage<f64, Dyn, Dyn>>(kernel: &'a K,
-                                          training_inputs: &SMatrix<S>,
-                                          noise_variance: f64)
-                                          -> Self
+    pub fn new(kernel: &'a K, training_inputs: Inputs<'a>, noise_variance: f64) -> Self
     {
-        let reference = training_inputs.row(0).into_owned();
-        let rest = kernel.kernel_without_constant(&reference, &reference) + noise_variance;
+        let reference = training_inputs.row(0);
+        let rest = kernel.kernel(reference, reference) + noise_variance;
         let constant = kernel.constant();
         let variance = constant + rest;
-        let is_valid = constant.is_normal() && constant > 0. && variance.is_normal() && variance > 0.;
+        // A reference without noise would give an infinite weight to the samples that have the same input.
+        let is_valid = constant > 0. && constant.is_normal() && variance.is_normal() && noise_variance > 0.;
         Reduction { kernel, constant: if is_valid { constant } else { 0. }, reference, rest, variance }
     }
 
@@ -51,29 +49,36 @@ impl<'a, K: Kernel> Reduction<'a, K>
     }
 
     /// Covariance between the reference and some inputs, without the constant.
-    fn reference_covariances<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> DVector<f64>
+    fn reference_covariances(&self, inputs: Inputs) -> DVector<f64>
     {
-        let covariance = |row| self.kernel.kernel_without_constant(&self.reference, &inputs.row(row));
+        let mut covariances = DVector::zeros(inputs.nrows());
         if self.constant > 0.
         {
-            DVector::from_fn(inputs.nrows(), |row, _| covariance(row))
+            self.kernel.kernel_batch(self.reference, &inputs, covariances.as_mut_slice());
         }
-        else
-        {
-            DVector::zeros(inputs.nrows())
-        }
+        covariances
     }
 
-    /// Computes `cov(x,y) - cov(x,reference) * cov(reference,y) / variance` from the covariances without the constant.
-    fn reduce(&self, covariance: f64, reference_x: f64, reference_y: f64) -> f64
+    /// Computes `cov(x,y) - cov(x,reference) * cov(reference,y) / variance` for several x.
+    ///
+    /// `covariances` contains the covariances without the constant, `references_x` and `reference_y` the ones with the reference.
+    fn reduce(&self, covariances: &mut [f64], references_x: &[f64], reference_y: f64)
     {
         if self.constant == 0.
         {
-            return covariance;
+            // The kernel can have a constant that is not valid.
+            let constant = self.kernel.constant();
+            covariances.iter_mut().for_each(|covariance| *covariance += constant);
+            return;
         }
-        self.constant / self.variance * (self.rest + covariance - reference_x - reference_y)
-        + self.rest / self.variance * covariance
-        - reference_x / self.variance * reference_y
+        // formula: k(x,y) + (constant * (rest - k(x,reference) - k(reference,y)) - k(x,reference) * k(reference,y)) / variance
+        let constant = self.constant / self.variance;
+        let reference_y_ratio = reference_y / self.variance;
+        let offset = constant * (self.rest - reference_y);
+        for (covariance, &reference_x) in covariances.iter_mut().zip(references_x)
+        {
+            *covariance += offset - reference_x * (constant + reference_y_ratio);
+        }
     }
 
     /// First row of the transposed decomposition, for some inputs.
@@ -83,51 +88,51 @@ impl<'a, K: Kernel> Reduction<'a, K>
     }
 
     /// Computes the lower triangular part of the covariance of some inputs, and the first column of its decomposition.
-    pub fn symmetric<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>)
-                                                -> (DMatrix<f64>, RowDVector<f64>)
+    pub fn symmetric(&self, inputs: Inputs) -> (DMatrix<f64>, RowDVector<f64>)
     {
         let references = self.reference_covariances(inputs);
-        let mut result = DMatrix::zeros(inputs.nrows(), inputs.nrows());
-        for (col, x) in inputs.row_iter().enumerate()
+        let nb_inputs = inputs.nrows();
+        let mut result = DMatrix::zeros(nb_inputs, nb_inputs);
+        for col in 0..nb_inputs
         {
-            for (row, y) in inputs.row_iter().enumerate().skip(col)
-            {
-                let covariance = self.kernel.kernel_without_constant(&x, &y);
-                result[(row, col)] = self.reduce(covariance, references[row], references[col]);
-            }
+            let covariances = &mut result.as_mut_slice()[col * nb_inputs + col..(col + 1) * nb_inputs];
+            self.kernel.kernel_batch(inputs.row(col), &inputs.skip(col), covariances);
+            self.reduce(covariances, &references.as_slice()[col..], references[col]);
         }
         let first_row = self.first_row(&references);
         (result, first_row)
     }
 
     /// Computes the variances of some inputs.
-    pub fn variances<S: Storage<f64, Dyn, Dyn>>(&self, inputs: &SMatrix<S>) -> DVector<f64>
+    pub fn variances(&self, inputs: Inputs) -> DVector<f64>
     {
         let references = self.reference_covariances(inputs);
         DVector::from_fn(inputs.nrows(), |i, _| {
             let input = inputs.row(i);
-            self.reduce(self.kernel.kernel_without_constant(&input, &input), references[i], references[i])
+            let mut variance = [self.kernel.kernel(input, input)];
+            self.reduce(&mut variance, &[references[i]], references[i]);
+            variance[0]
         })
     }
 
     /// Computes the covariance between the training samples and some inputs.
-    /// Its first row is the one of `l^-1 * cov(train,input)` if a step is done.
-    pub fn covariance<S1: Storage<f64, Dyn, Dyn>, S2: Storage<f64, Dyn, Dyn>>(&self,
-                                                                              training_inputs: &SMatrix<S1>,
-                                                                              inputs: &SMatrix<S2>)
-                                                                              -> DMatrix<f64>
+    /// If a step is done, its first row is the one of `l^-1 * cov(train,input)`.
+    pub fn covariance(&self, training_inputs: Inputs, inputs: Inputs) -> DMatrix<f64>
     {
-        if self.constant == 0.
-        {
-            return make_covariance_matrix(training_inputs, inputs, self.kernel);
-        }
         let training_references = self.reference_covariances(training_inputs);
-        let references = self.reference_covariances(inputs);
-        let mut result = DMatrix::from_fn(training_inputs.nrows(), inputs.nrows(), |row, col| {
-            let covariance = self.kernel.kernel_without_constant(&training_inputs.row(row), &inputs.row(col));
-            self.reduce(covariance, training_references[row], references[col])
-        });
-        result.set_row(0, &self.first_row(&references));
+        let mut result = DMatrix::zeros(training_inputs.nrows(), inputs.nrows());
+        for (col, mut covariances) in result.column_iter_mut().enumerate()
+        {
+            let covariances = covariances.as_mut_slice();
+            self.kernel.kernel_batch(inputs.row(col), &training_inputs, covariances);
+            // The first training sample is the reference.
+            let reference = covariances[0];
+            self.reduce(covariances, training_references.as_slice(), reference);
+            if self.constant > 0.
+            {
+                covariances[0] = (self.constant + reference) / self.variance.sqrt();
+            }
+        }
         result
     }
 

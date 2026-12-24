@@ -37,15 +37,71 @@
 //!
 //! ## Your own kernels
 //!
-//! User-defined kernels should implement the [`Kernel`] trait.
+//! User-defined kernels should implement the [`Kernel`] trait, which requires a formula, its gradient and its parameters:
+//!
+//! ```rust
+//! use friedrich::gaussian_process::GaussianProcess;
+//! use friedrich::kernel::{distance_squared, Kernel};
+//!
+//! /// k(x,y) = A exp(-||x-y|| / l)
+//! #[derive(Default)]
+//! struct Laplacian
+//! {
+//!     ls: f64,
+//!     ampl: f64
+//! }
+//!
+//! impl Kernel for Laplacian
+//! {
+//!     fn nb_parameters(&self) -> usize
+//!     {
+//!         2
+//!     }
+//!
+//!     fn kernel(&self, x: &[f64], y: &[f64]) -> f64
+//!     {
+//!         self.ampl * (-distance_squared(x, y).sqrt() / self.ls).exp()
+//!     }
+//!
+//!     fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
+//!     {
+//!         let distance = distance_squared(x, y).sqrt();
+//!         let similarity = (-distance / self.ls).exp();
+//!         gradient[0] = self.ampl * similarity * distance / (self.ls * self.ls);
+//!         gradient[1] = similarity;
+//!     }
+//!
+//!     fn get_parameters(&self) -> Vec<f64>
+//!     {
+//!         vec![self.ls, self.ampl]
+//!     }
+//!
+//!     fn set_parameters(&mut self, parameters: &[f64])
+//!     {
+//!         self.ls = parameters[0];
+//!         self.ampl = parameters[1];
+//!     }
+//! }
+//!
+//! let inputs = vec![vec![0.8], vec![1.2], vec![3.8], vec![4.2]];
+//! let outputs = vec![3.0, 4.0, -2.0, -2.0];
+//! let gp = GaussianProcess::builder(inputs, outputs).set_kernel(Laplacian { ls: 1., ampl: 1. })
+//!                                                   .fit_kernel()
+//!                                                   .train();
+//! println!("prediction: {}", gp.predict(&vec![1.0]));
+//! ```
+//!
+//! The other functions of the trait are optional: they give a better start to the fit, a better precision or a faster computation.
+//!
 //! With the `friedrich_autodiff` feature, the `autodiff` module lets you define a kernel without writing its gradient.
 //!
 //! To learn more about the implementation of kernels adapted to a particular problem, we recommend chapters two (*Expressing Structure with Kernels*) and three (*Automatic Model Construction*) of the very good [Automatic Model Construction with Gaussian Processes](http://www.cs.toronto.edu/~duvenaud/thesis.pdf).
 //!
 //! This implementation is inspired by [rusty-machine's](https://github.com/AtheMathmo/rusty-machine/blob/master/src/learning/toolkit/kernel.rs).
 
-use crate::algebra::{is_constant, output_variance, SMatrix, SRowVector, SVector};
-use nalgebra::{storage::Storage, Dyn, MatrixView, U1};
+use crate::algebra::{is_constant, output_variance, EMatrix};
+pub use crate::algebra::Inputs;
+use nalgebra::{DMatrix, DVector};
 use std::ops::{Add, Mul};
 
 //---------------------------------------------------------------------------------------
@@ -53,7 +109,9 @@ use std::ops::{Add, Mul};
 
 /// The Kernel trait.
 ///
-/// User-defined kernels should implement this trait.
+/// User-defined kernels should implement this trait, see the [example](crate::kernel#your-own-kernels).
+///
+/// The covariance between two inputs is `constant() + kernel(x,y)`, where the constant is zero unless you define it.
 pub trait Kernel: Default
 {
     /// Returns the number of parameters (such as the length scale and the amplitude) of the kernel.
@@ -61,84 +119,17 @@ pub trait Kernel: Default
     /// This value should not change once the model is trained.
     fn nb_parameters(&self) -> usize;
 
-    /// Can the kernel be rescaled (see the `rescale` function)? This value is `false` by default.
-    ///
-    /// This value should not change once the model is trained.
-    fn is_scalable(&self) -> bool
-    {
-        false // TODO check whether more existing kernel can be made is_scalable
-    }
-
-    /// Multiplies the amplitude of the kernel by the `scale` parameter such that a kernel `a*K(x,y)` becomes `scale*a*K(x,y)`.
-    ///
-    /// When possible, do implement this function as it lets the fit start with the best amplitude.
-    ///
-    /// *WARNING:* the code will panic if you set `is_scalable` to `true` without providing an implementation of this function.
-    fn rescale(&mut self, _scale: f64)
-    {
-        // TODO Get rid of test and add ScalableKernel trait once specialization lands on stable.
-        if self.is_scalable()
-        {
-            unimplemented!("Please implement the `rescale` function if you set `is_scalable` to true.")
-        }
-        else
-        {
-            panic!("You tried to rescale a Kernel that is not Scalable!")
-        }
-    }
-
-    /// Takes two equal length slices (row vector) and returns a scalar.
+    /// Computes the covariance between two inputs, without the [`Kernel::constant`].
     ///
     /// NOTE: By default, the fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
     /// it is the duty of the function implementer to deal with them properly (such as using an absolute value).
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64;
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64;
 
-    /// Takes two equal length slices (row vector) and returns a vector containing the derivative for each parameter, in the same order as `get_parameters`.
+    /// Computes the derivative of [`Kernel::kernel`] for each parameter, in the same order as `get_parameters`.
     ///
     /// NOTE: By default, the fit does not change the sign of the parameters but the users can set illegal ones (such as negative parameters),
     /// it is the duty of the function implementer to deal with them properly (such as using the absolute value of the parameter and multiplying its gradient by its original sign).
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>;
-
-    /// Optional, a constant that is part of all the covariances: `kernel = constant + kernel_without_constant`.
-    ///
-    /// It improves the precision of the models with a large length scale, for which all the covariances are almost equal to the amplitude.
-    /// It is only useful if `kernel_without_constant` is precise when it is close to zero, for example by using `exp_m1`.
-    ///
-    /// By default, the constant is zero.
-    fn constant(&self) -> f64
-    {
-        0.
-    }
-
-    /// Optional, computes the kernel minus its [`Kernel::constant`].
-    fn kernel_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                                     x1: &SRowVector<S1>,
-                                                                                     x2: &SRowVector<S2>)
-                                                                                     -> f64
-    {
-        self.kernel(x1, x2)
-    }
-
-    /// Optional, derivative of [`Kernel::constant`] for each parameter.
-    fn constant_gradient(&self) -> Vec<f64>
-    {
-        vec![0.; self.nb_parameters()]
-    }
-
-    /// Optional, derivative of [`Kernel::kernel_without_constant`] for each parameter.
-    fn gradient_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                                       x1: &SRowVector<S1>,
-                                                                                       x2: &SRowVector<S2>)
-                                                                                       -> Vec<f64>
-    {
-        self.gradient(x1, x2)
-    }
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64]);
 
     /// Returns a vector containing all the parameters of the kernel.
     fn get_parameters(&self) -> Vec<f64>;
@@ -158,10 +149,61 @@ pub trait Kernel: Default
     /// Optional, sets the kernel parameters from the training data using fast heuristics.
     /// The outputs are what is left once the prior is removed, unless it explains them exactly.
     /// This is used as a starting point for the fit.
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            _training_inputs: &SMatrix<SM>,
-                                                                            _training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, _training_inputs: &DMatrix<f64>, _training_outputs: &DVector<f64>) {}
+
+    /// Optional, multiplies the covariances by `scale`, usually by changing the amplitude.
+    /// Returns `false`, without a change, if the kernel cannot do it.
+    ///
+    /// When possible, do implement this function as it lets the fit start with the best amplitude.
+    fn rescale(&mut self, _scale: f64) -> bool
     {
+        false
+    }
+
+    /// Optional, a positive constant that is a part of all the covariances. It is zero by default.
+    ///
+    /// It improves the precision of the models with a large length scale: all the covariances are then almost equal to the amplitude, and a `f64` has few digits left for their differences.
+    /// For example, a kernel `A exp(-d)` can return `A` here and `A * (-d).exp_m1()` in [`Kernel::kernel`].
+    ///
+    /// You must also implement [`Kernel::constant_gradient`].
+    fn constant(&self) -> f64
+    {
+        0.
+    }
+
+    /// Optional, computes the derivative of [`Kernel::constant`] for each parameter.
+    fn constant_gradient(&self, gradient: &mut [f64])
+    {
+        gradient.fill(0.);
+    }
+
+    /// Optional, computes [`Kernel::kernel`] between an input and several others.
+    ///
+    /// Implement it if it can be faster than one call per input.
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        for (row, covariance) in covariances.iter_mut().enumerate()
+        {
+            *covariance = self.kernel(x, inputs.row(row));
+        }
+    }
+
+    /// Optional, computes [`Kernel::gradient`] between an input and several others.
+    /// `gradients` contains the derivatives of the first parameter for all the inputs, then the ones of the second parameter.
+    ///
+    /// Implement it if it can be faster than one call per input.
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        let nb_inputs = inputs.nrows();
+        let mut gradient = vec![0.; self.nb_parameters()];
+        for row in 0..nb_inputs
+        {
+            self.gradient(x, inputs.row(row), &mut gradient);
+            for (p, &value) in gradient.iter().enumerate()
+            {
+                gradients[p * nb_inputs + row] = value;
+            }
+        }
     }
 }
 
@@ -172,7 +214,7 @@ pub trait Kernel: Default
 ///
 /// Uses half of the mean distance between points: a fit that starts with a bandwidth that is too large can mistake the signal for noise.
 /// Returns `None` if all the points are identical, up to rounding errors.
-fn fit_bandwidth_mean<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> Option<f64>
+fn fit_bandwidth_mean(training_inputs: &DMatrix<f64>) -> Option<f64>
 {
     // Builds the sum of all distances between different samples.
     let mut sum_distances = 0.;
@@ -195,7 +237,7 @@ fn fit_bandwidth_mean<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -
 
 /// Outputs the variance of the outputs as a best guess of the amplitude.
 /// Returns `None` if all the outputs are identical.
-fn fit_amplitude_var<S: Storage<f64, Dyn, U1>>(training_outputs: &SVector<S>) -> Option<f64>
+fn fit_amplitude_var(training_outputs: &DVector<f64>) -> Option<f64>
 {
     Some(output_variance(training_outputs)).filter(|&v| v > 0.)
 }
@@ -207,52 +249,157 @@ fn limit_distance_squared(distance_squared: f64) -> f64
     if distance_squared > 1e200 { 1e200 } else { distance_squared }
 }
 
-/// Computes the squared distance between two row vectors.
-fn distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(x1: &SRowVector<S1>,
-                                                                          x2: &SRowVector<S2>)
-                                                                          -> f64
+/// Computes the squared distance between two inputs, limited to a finite value.
+pub fn distance_squared(x: &[f64], y: &[f64]) -> f64
 {
-    let distance_squared = if x1.len() < 8
+    limit_distance_squared(x.iter().zip(y).map(|(a, b)| (a - b) * (a - b)).sum())
+}
+
+/// Computes the squared distances between an input and several others.
+/// Each dimension is divided by its length scale, a missing value is equivalent to one.
+fn distances_squared(x: &[f64], inputs: &Inputs, ls: &[f64], distances: &mut [f64])
+{
+    distances.fill(0.);
+    for (column, &a) in x.iter().enumerate()
     {
-        // Faster for short vectors as it does not allocate.
-        x1.iter().zip(x2.iter()).map(|(a, b)| (a - b) * (a - b)).sum()
+        let l = ls.get(column).copied().unwrap_or(1.);
+        for (distance, b) in distances.iter_mut().zip(inputs.column(column))
+        {
+            *distance += ((a - b) / l) * ((a - b) / l);
+        }
     }
-    else
+    distances.iter_mut().for_each(|distance| *distance = limit_distance_squared(*distance));
+}
+
+/// Computes `exp(x)` and `exp(x) - 1` for a negative x.
+///
+/// It is as precise as `exp` and `exp_m1`, but the compiler can apply it to several values at the same time.
+#[inline(always)]
+fn exp_and_exp_m1(x: f64) -> (f64, f64)
+{
+    // Inverse of the factorials, from 13 to 2.
+    const COEFFICIENTS: [f64; 12] = [1. / 6227020800.,
+                                     1. / 479001600.,
+                                     1. / 39916800.,
+                                     1. / 3628800.,
+                                     1. / 362880.,
+                                     1. / 40320.,
+                                     1. / 5040.,
+                                     1. / 720.,
+                                     1. / 120.,
+                                     1. / 24.,
+                                     1. / 6.,
+                                     1. / 2.];
+    // ln(2), as the sum of a number with few digits and a correction.
+    const LN_2_HIGH: f64 = 0.693_147_180_369_123_8;
+    const LN_2_LOW: f64 = 1.908_214_929_270_587_7e-10;
+    // Adding it to a number rounds the number, its last bits are then an integer.
+    const ROUND: f64 = 6755399441055744.;
+
+    // The exponential is negligible below this limit, NaN are kept.
+    let is_negligible = x < -700.;
+    let x = if is_negligible { -700. } else { x };
+    // formula: exp(x) = 2^k * exp(rest), where rest is small enough to use a Taylor series
+    let shifted = x * std::f64::consts::LOG2_E + ROUND;
+    let k = shifted - ROUND;
+    let rest = (x - k * LN_2_HIGH) - k * LN_2_LOW;
+    let mut series = 0.;
+    for coefficient in COEFFICIENTS
     {
-        (x1 - x2).norm_squared()
-    };
-    limit_distance_squared(distance_squared)
+        series = (series + coefficient) * rest;
+    }
+    let exp_m1_rest = rest + series * rest;
+    let power = f64::from_bits(shifted.to_bits().wrapping_add(1023) << 52);
+    let exp = power * exp_m1_rest + power;
+    (if is_negligible { 0. } else { exp }, power * exp_m1_rest + (power - 1.))
+}
+
+/// Computes `exp(x) - 1` for a negative x, without rounding errors when x is small.
+#[inline(always)]
+fn exp_m1_negative(x: f64) -> f64
+{
+    exp_and_exp_m1(x).1
+}
+
+/// Limits a distance once it is divided by the length scale, its powers must stay finite.
+#[inline(always)]
+fn limit_scaled_distance(distance: f64) -> f64
+{
+    if distance > 1e50 { 1e50 } else { distance }
+}
+
+/// Computes `x² * sum(coefficients * x^k)`.
+#[inline(always)]
+fn series(x: f64, coefficients: &[f64]) -> f64
+{
+    let mut sum = 0.;
+    for &coefficient in coefficients.iter().rev()
+    {
+        sum = sum * x + coefficient;
+    }
+    x * x * sum
+}
+
+/// Computes `(1 + x) * exp(-x) - 1` without rounding errors when x is small.
+#[inline(always)]
+fn matern1_m1(x: f64) -> f64
+{
+    // formula: (-1)^k / k! * (1 - k), starting at k = 2
+    const COEFFICIENTS: [f64; 15] = [-1. / 2.,
+                                     1. / 3.,
+                                     -1. / 8.,
+                                     1. / 30.,
+                                     -1. / 144.,
+                                     1. / 840.,
+                                     -1. / 5760.,
+                                     1. / 45360.,
+                                     -1. / 403200.,
+                                     1. / 3991680.,
+                                     -1. / 43545600.,
+                                     1. / 518918400.,
+                                     -1. / 6706022400.,
+                                     1. / 93405312000.,
+                                     -1. / 1394852659200.];
+    let direct = (1. + x) * exp_and_exp_m1(-x).0 - 1.;
+    let series = series(x, &COEFFICIENTS);
+    if x < 0.5 { series } else { direct }
 }
 
 /// Computes `(1 + x + x²/3) * exp(-x) - 1` without rounding errors when x is small.
-fn matern2_minus_one(x: f64) -> f64
+#[inline(always)]
+fn matern2_m1(x: f64) -> f64
 {
-    if x > 0.5
-    {
-        return (1. + x + x * x / 3.) * (-x).exp() - 1.;
-    }
-    // formula: sum((-x)^k / k! * (1 - k + k*(k-1)/3))
-    let mut term = 1.;
-    let mut sum = 0.;
-    for k in 1..16
-    {
-        let k = k as f64;
-        term *= -x / k;
-        sum += term * (1. - k + k * (k - 1.) / 3.);
-    }
-    sum
+    // formula: (-1)^k / k! * (1 - k) * (3 - k) / 3, starting at k = 2
+    const COEFFICIENTS: [f64; 15] = [-1. / 6.,
+                                     0.,
+                                     1. / 24.,
+                                     -1. / 45.,
+                                     1. / 144.,
+                                     -1. / 630.,
+                                     1. / 3456.,
+                                     -1. / 22680.,
+                                     1. / 172800.,
+                                     -1. / 1496880.,
+                                     1. / 14515200.,
+                                     -1. / 155675520.,
+                                     1. / 1828915200.,
+                                     -1. / 23351328000.,
+                                     1. / 321889075200.];
+    let direct = (1. + x + x * x / 3.) * exp_and_exp_m1(-x).0 - 1.;
+    let series = series(x, &COEFFICIENTS);
+    if x < 0.5 { series } else { direct }
 }
 
 /// Mean of the squared outputs, a guess of the amplitude for the kernels that also model the mean of the data.
 /// Returns `None` if all the outputs are zero.
-fn fit_amplitude_square<S: Storage<f64, Dyn, U1>>(training_outputs: &SVector<S>) -> Option<f64>
+fn fit_amplitude_square(training_outputs: &DVector<f64>) -> Option<f64>
 {
     Some(training_outputs.norm_squared() / training_outputs.nrows() as f64).filter(|&v| v > 0.)
 }
 
 /// Mean of the squared norm of the inputs.
 /// Returns `None` if all the inputs are zero.
-fn fit_input_square<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> Option<f64>
+fn fit_input_square(training_inputs: &DMatrix<f64>) -> Option<f64>
 {
     Some(training_inputs.norm_squared() / training_inputs.nrows() as f64).filter(|&v| v > 0.)
 }
@@ -260,7 +407,7 @@ fn fit_input_square<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> 
 /// Provides a rough estimate for the bandwidth of each input dimension.
 ///
 /// They are such that the typical scaled distance between two points is close to two.
-fn fit_bandwidth_per_dimension<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMatrix<S>) -> Vec<f64>
+fn fit_bandwidth_per_dimension(training_inputs: &DMatrix<f64>) -> Vec<f64>
 {
     let nb_dimensions = training_inputs.ncols() as f64;
     training_inputs.column_iter()
@@ -271,19 +418,33 @@ fn fit_bandwidth_per_dimension<S: Storage<f64, Dyn, Dyn>>(training_inputs: &SMat
                    .collect()
 }
 
-/// Computes the squared distance between two row vectors after a division by the length scale of each dimension.
-fn scaled_distance_squared<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(x1: &SRowVector<S1>,
-                                                                                 x2: &SRowVector<S2>,
-                                                                                 ls: &[f64])
-                                                                                 -> f64
+/// Computes the squared distance between two inputs after a division by the length scale of each dimension.
+fn scaled_distance_squared(x: &[f64], y: &[f64], ls: &[f64]) -> f64
 {
-    assert!(ls.len() <= x1.len(), "There are more length scales than input dimensions.");
-    let distance_squared = x1.iter()
-                             .zip(x2.iter())
-                             .zip(ls.iter().copied().chain(std::iter::repeat(1.)))
-                             .map(|((a, b), l)| ((a - b) / l).powi(2))
-                             .sum();
+    let distance_squared = x.iter()
+                            .zip(y)
+                            .zip(ls.iter().copied().chain(std::iter::repeat(1.)))
+                            .map(|((a, b), l)| ((a - b) / l).powi(2))
+                            .sum();
     limit_distance_squared(distance_squared)
+}
+
+/// Panics if there are too many length scales.
+fn check_length_scales(x: &[f64], ls: &[f64])
+{
+    assert!(ls.len() <= x.len(), "There are more length scales than input dimensions.");
+}
+
+/// Can the kernel be multiplied by a constant?
+fn is_scalable<K: Kernel>(kernel: &mut K) -> bool
+{
+    kernel.rescale(1.)
+}
+
+/// Computes the dot product of two inputs.
+fn dot(x: &[f64], y: &[f64]) -> f64
+{
+    x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
 //---------------------------------------------------------------------------------------
@@ -314,48 +475,63 @@ impl<T, U> Kernel for KernelSum<T, U>
         self.k1.nb_parameters() + self.k2.nb_parameters()
     }
 
-    fn is_scalable(&self) -> bool
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        self.k1.is_scalable() && self.k2.is_scalable()
+        self.k1.kernel(x, y) + self.k2.kernel(x, y)
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        self.k1.kernel(x1, x2) + self.k2.kernel(x1, x2)
+        let (gradient1, gradient2) = gradient.split_at_mut(self.k1.nb_parameters());
+        self.k1.gradient(x, y, gradient1);
+        self.k2.gradient(x, y, gradient2);
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn constant(&self) -> f64
     {
-        let mut g1 = self.k1.gradient(x1, x2);
-        let mut g2 = self.k2.gradient(x1, x2);
-        g1.append(&mut g2);
-        g1
+        self.k1.constant() + self.k2.constant()
     }
 
-    fn rescale(&mut self, scale: f64)
+    fn constant_gradient(&self, gradient: &mut [f64])
     {
-        self.k1.rescale(scale);
-        self.k2.rescale(scale);
+        let (gradient1, gradient2) = gradient.split_at_mut(self.k1.nb_parameters());
+        self.k1.constant_gradient(gradient1);
+        self.k2.constant_gradient(gradient2);
+    }
+
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        let mut covariances2 = vec![0.; covariances.len()];
+        self.k1.kernel_batch(x, inputs, covariances);
+        self.k2.kernel_batch(x, inputs, &mut covariances2);
+        covariances.iter_mut().zip(covariances2).for_each(|(c1, c2)| *c1 += c2);
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        let (gradients1, gradients2) = gradients.split_at_mut(self.k1.nb_parameters() * inputs.nrows());
+        self.k1.gradient_batch(x, inputs, gradients1);
+        self.k2.gradient_batch(x, inputs, gradients2);
+    }
+
+    fn rescale(&mut self, scale: f64) -> bool
+    {
+        let is_scalable = is_scalable(&mut self.k1) && is_scalable(&mut self.k2);
+        is_scalable && self.k1.rescale(scale) && self.k2.rescale(scale)
     }
 
     fn get_parameters(&self) -> Vec<f64>
     {
-        let mut p1 = self.k1.get_parameters();
-        let mut p2 = self.k2.get_parameters();
-        p1.append(&mut p2);
-        p1
+        let mut parameters = self.k1.get_parameters();
+        parameters.append(&mut self.k2.get_parameters());
+        parameters
     }
 
     fn set_parameters(&mut self, parameters: &[f64])
     {
-        self.k1.set_parameters(&parameters[..self.k1.nb_parameters()]);
-        self.k2.set_parameters(&parameters[self.k1.nb_parameters()..]);
+        let (parameters1, parameters2) = parameters.split_at(self.k1.nb_parameters());
+        self.k1.set_parameters(parameters1);
+        self.k2.set_parameters(parameters2);
     }
 
     fn can_change_sign(&self, parameter: usize) -> bool
@@ -367,9 +543,7 @@ impl<T, U> Kernel for KernelSum<T, U>
         }
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         self.k1.heuristic_fit(training_inputs, training_outputs);
         self.k2.heuristic_fit(training_inputs, training_outputs);
@@ -411,55 +585,108 @@ impl<T, U> Kernel for KernelProd<T, U>
         self.k1.nb_parameters() + self.k2.nb_parameters()
     }
 
-    fn is_scalable(&self) -> bool
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        self.k1.is_scalable() || self.k2.is_scalable()
+        // formula: (c1 + k1) * (c2 + k2) - c1 * c2
+        let k2 = self.k2.kernel(x, y);
+        self.k1.kernel(x, y) * (self.k2.constant() + k2) + self.k1.constant() * k2
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        self.k1.kernel(x1, x2) * self.k2.kernel(x1, x2)
-    }
-
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
-    {
-        let k1 = self.k1.kernel(x1, x2);
-        let k2 = self.k2.kernel(x1, x2);
-        let g1 = self.k1.gradient(x1, x2);
-        let g2 = self.k2.gradient(x1, x2);
-        g1.iter().map(|g1| g1 * k2).chain(g2.iter().map(|g2| g2 * k1)).collect()
-    }
-
-    fn rescale(&mut self, scale: f64)
-    {
-        if self.k1.is_scalable()
+        let nb_parameters1 = self.k1.nb_parameters();
+        let (k1, k2) = (self.k1.kernel(x, y), self.k2.kernel(x, y));
+        let (gradient1, gradient2) = gradient.split_at_mut(nb_parameters1);
+        self.k1.gradient(x, y, gradient1);
+        self.k2.gradient(x, y, gradient2);
+        let mut constant_gradient = vec![0.; self.nb_parameters()];
+        self.k1.constant_gradient(&mut constant_gradient[..nb_parameters1]);
+        self.k2.constant_gradient(&mut constant_gradient[nb_parameters1..]);
+        for (g, c) in gradient1.iter_mut().zip(&constant_gradient[..nb_parameters1])
         {
-            self.k1.rescale(scale);
+            *g = *g * (self.k2.constant() + k2) + c * k2;
         }
-        else
+        for (g, c) in gradient2.iter_mut().zip(&constant_gradient[nb_parameters1..])
         {
-            self.k2.rescale(scale);
+            *g = *g * (self.k1.constant() + k1) + c * k1;
         }
+    }
+
+    fn constant(&self) -> f64
+    {
+        self.k1.constant() * self.k2.constant()
+    }
+
+    fn constant_gradient(&self, gradient: &mut [f64])
+    {
+        let (gradient1, gradient2) = gradient.split_at_mut(self.k1.nb_parameters());
+        self.k1.constant_gradient(gradient1);
+        self.k2.constant_gradient(gradient2);
+        gradient1.iter_mut().for_each(|g| *g *= self.k2.constant());
+        gradient2.iter_mut().for_each(|g| *g *= self.k1.constant());
+    }
+
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        let (constant1, constant2) = (self.k1.constant(), self.k2.constant());
+        let mut covariances2 = vec![0.; covariances.len()];
+        self.k1.kernel_batch(x, inputs, covariances);
+        self.k2.kernel_batch(x, inputs, &mut covariances2);
+        for (k1, k2) in covariances.iter_mut().zip(covariances2)
+        {
+            *k1 = *k1 * (constant2 + k2) + constant1 * k2;
+        }
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        let nb_inputs = inputs.nrows();
+        let nb_parameters1 = self.k1.nb_parameters();
+        let (mut covariances1, mut covariances2) = (vec![0.; nb_inputs], vec![0.; nb_inputs]);
+        self.k1.kernel_batch(x, inputs, &mut covariances1);
+        self.k2.kernel_batch(x, inputs, &mut covariances2);
+        let mut constant_gradient = vec![0.; self.nb_parameters()];
+        self.k1.constant_gradient(&mut constant_gradient[..nb_parameters1]);
+        self.k2.constant_gradient(&mut constant_gradient[nb_parameters1..]);
+
+        let (gradients1, gradients2) = gradients.split_at_mut(nb_parameters1 * nb_inputs);
+        self.k1.gradient_batch(x, inputs, gradients1);
+        self.k2.gradient_batch(x, inputs, gradients2);
+        for (p, gradients) in gradients.chunks_exact_mut(nb_inputs.max(1)).enumerate()
+        {
+            // The derivative of a kernel is multiplied by the other kernel.
+            let (constant, covariances) = if p < nb_parameters1
+            {
+                (self.k2.constant(), &covariances2)
+            }
+            else
+            {
+                (self.k1.constant(), &covariances1)
+            };
+            for (g, k) in gradients.iter_mut().zip(covariances)
+            {
+                *g = *g * (constant + k) + constant_gradient[p] * k;
+            }
+        }
+    }
+
+    fn rescale(&mut self, scale: f64) -> bool
+    {
+        self.k1.rescale(scale) || self.k2.rescale(scale)
     }
 
     fn get_parameters(&self) -> Vec<f64>
     {
-        let mut p1 = self.k1.get_parameters();
-        let mut p2 = self.k2.get_parameters();
-        p1.append(&mut p2);
-        p1
+        let mut parameters = self.k1.get_parameters();
+        parameters.append(&mut self.k2.get_parameters());
+        parameters
     }
 
     fn set_parameters(&mut self, parameters: &[f64])
     {
-        self.k1.set_parameters(&parameters[..self.k1.nb_parameters()]);
-        self.k2.set_parameters(&parameters[self.k1.nb_parameters()..]);
+        let (parameters1, parameters2) = parameters.split_at(self.k1.nb_parameters());
+        self.k1.set_parameters(parameters1);
+        self.k2.set_parameters(parameters2);
     }
 
     fn can_change_sign(&self, parameter: usize) -> bool
@@ -471,9 +698,7 @@ impl<T, U> Kernel for KernelProd<T, U>
         }
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         // Only one of the kernels should take the amplitude of the outputs.
         let standard_deviation = output_variance(training_outputs).sqrt();
@@ -483,9 +708,9 @@ impl<T, U> Kernel for KernelProd<T, U>
         }
         else
         {
-            training_outputs.clone_owned()
+            training_outputs.clone()
         };
-        if self.k1.is_scalable()
+        if is_scalable(&mut self.k1)
         {
             self.k1.heuristic_fit(training_inputs, training_outputs);
             self.k2.heuristic_fit(training_inputs, &normalized_outputs);
@@ -581,13 +806,14 @@ impl<K: Kernel> OnColumns<K>
 /// Maximum number of columns that are copied without an allocation.
 const MAX_STACK_COLUMNS: usize = 8;
 
-/// Copies some columns of a row, `buffer` is used if it is large enough.
-fn select_columns<'a, S: Storage<f64, U1, Dyn>>(row: &SRowVector<S>,
-                                                columns: &[usize],
-                                                buffer: &'a mut [f64; MAX_STACK_COLUMNS],
-                                                allocated: &'a mut Vec<f64>)
-                                                -> MatrixView<'a, f64, U1, Dyn>
+/// Copies some columns of an input, `buffer` is used if it is large enough.
+fn select_columns<'a>(input: &[f64],
+                      columns: &[usize],
+                      buffer: &'a mut [f64; MAX_STACK_COLUMNS],
+                      allocated: &'a mut Vec<f64>)
+                      -> &'a [f64]
 {
+    check_columns(columns, input.len());
     let nb_columns = columns.len();
     let values = if nb_columns <= MAX_STACK_COLUMNS
     {
@@ -600,12 +826,19 @@ fn select_columns<'a, S: Storage<f64, U1, Dyn>>(row: &SRowVector<S>,
     };
     for (value, &column) in values.iter_mut().zip(columns)
     {
-        assert!(column < row.len(),
-                "OnColumns: there is no column {column}, the inputs have {} columns.",
-                row.len());
-        *value = row[column];
+        *value = input[column];
     }
-    MatrixView::from_slice_generic(values, U1, Dyn(nb_columns))
+    values
+}
+
+/// Panics if a column does not exist.
+fn check_columns(columns: &[usize], nb_columns: usize)
+{
+    for &column in columns
+    {
+        assert!(column < nb_columns,
+                "OnColumns: there is no column {column}, the inputs have {nb_columns} columns.");
+    }
 }
 
 impl<K: Kernel> Kernel for OnColumns<K>
@@ -615,44 +848,67 @@ impl<K: Kernel> Kernel for OnColumns<K>
         self.kernel.nb_parameters()
     }
 
-    fn is_scalable(&self) -> bool
-    {
-        self.kernel.is_scalable()
-    }
-
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
         if self.columns.is_empty()
         {
-            return self.kernel.kernel(x1, x2);
+            return self.kernel.kernel(x, y);
         }
-        let (mut buffer1, mut buffer2) = ([0.; MAX_STACK_COLUMNS], [0.; MAX_STACK_COLUMNS]);
-        let (mut allocated1, mut allocated2) = (Vec::new(), Vec::new());
-        let x1 = select_columns(x1, &self.columns, &mut buffer1, &mut allocated1);
-        let x2 = select_columns(x2, &self.columns, &mut buffer2, &mut allocated2);
-        self.kernel.kernel(&x1, &x2)
+        let (mut buffer_x, mut buffer_y) = ([0.; MAX_STACK_COLUMNS], [0.; MAX_STACK_COLUMNS]);
+        let (mut allocated_x, mut allocated_y) = (Vec::new(), Vec::new());
+        let x = select_columns(x, &self.columns, &mut buffer_x, &mut allocated_x);
+        let y = select_columns(y, &self.columns, &mut buffer_y, &mut allocated_y);
+        self.kernel.kernel(x, y)
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
         if self.columns.is_empty()
         {
-            return self.kernel.gradient(x1, x2);
+            return self.kernel.gradient(x, y, gradient);
         }
-        let (mut buffer1, mut buffer2) = ([0.; MAX_STACK_COLUMNS], [0.; MAX_STACK_COLUMNS]);
-        let (mut allocated1, mut allocated2) = (Vec::new(), Vec::new());
-        let x1 = select_columns(x1, &self.columns, &mut buffer1, &mut allocated1);
-        let x2 = select_columns(x2, &self.columns, &mut buffer2, &mut allocated2);
-        self.kernel.gradient(&x1, &x2)
+        let (mut buffer_x, mut buffer_y) = ([0.; MAX_STACK_COLUMNS], [0.; MAX_STACK_COLUMNS]);
+        let (mut allocated_x, mut allocated_y) = (Vec::new(), Vec::new());
+        let x = select_columns(x, &self.columns, &mut buffer_x, &mut allocated_x);
+        let y = select_columns(y, &self.columns, &mut buffer_y, &mut allocated_y);
+        self.kernel.gradient(x, y, gradient)
     }
 
-    fn rescale(&mut self, scale: f64)
+    fn constant(&self) -> f64
+    {
+        self.kernel.constant()
+    }
+
+    fn constant_gradient(&self, gradient: &mut [f64])
+    {
+        self.kernel.constant_gradient(gradient)
+    }
+
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        if self.columns.is_empty()
+        {
+            return self.kernel.kernel_batch(x, inputs, covariances);
+        }
+        let (mut buffer, mut allocated) = ([0.; MAX_STACK_COLUMNS], Vec::new());
+        let x = select_columns(x, &self.columns, &mut buffer, &mut allocated);
+        let inputs = EMatrix::new(inputs.select_columns(&self.columns));
+        self.kernel.kernel_batch(x, &inputs.as_inputs(), covariances)
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        if self.columns.is_empty()
+        {
+            return self.kernel.gradient_batch(x, inputs, gradients);
+        }
+        let (mut buffer, mut allocated) = ([0.; MAX_STACK_COLUMNS], Vec::new());
+        let x = select_columns(x, &self.columns, &mut buffer, &mut allocated);
+        let inputs = EMatrix::new(inputs.select_columns(&self.columns));
+        self.kernel.gradient_batch(x, &inputs.as_inputs(), gradients)
+    }
+
+    fn rescale(&mut self, scale: f64) -> bool
     {
         self.kernel.rescale(scale)
     }
@@ -672,9 +928,7 @@ impl<K: Kernel> Kernel for OnColumns<K>
         self.kernel.can_change_sign(parameter)
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         if self.columns.is_empty()
         {
@@ -682,12 +936,7 @@ impl<K: Kernel> Kernel for OnColumns<K>
         }
         else
         {
-            for &column in &self.columns
-            {
-                assert!(column < training_inputs.ncols(),
-                        "OnColumns: there is no column {column}, the inputs have {} columns.",
-                        training_inputs.ncols());
-            }
+            check_columns(&self.columns, training_inputs.ncols());
             self.kernel.heuristic_fit(&training_inputs.select_columns(&self.columns), training_outputs)
         }
     }
@@ -737,21 +986,24 @@ impl Kernel for Linear
         1
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        x1.dot(x2) + self.c.abs()
+        dot(x, y)
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      _x1: &SRowVector<S1>,
-                                                                      _x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn gradient(&self, _x: &[f64], _y: &[f64], gradient: &mut [f64])
     {
-        let grad_c = self.c.signum();
-        vec![grad_c]
+        gradient[0] = 0.;
+    }
+
+    fn constant(&self) -> f64
+    {
+        self.c.abs()
+    }
+
+    fn constant_gradient(&self, gradient: &mut [f64])
+    {
+        gradient[0] = self.c.signum();
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -764,9 +1016,7 @@ impl Kernel for Linear
         self.c = parameters[0];
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            _training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, _training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         self.c = fit_amplitude_square(training_outputs).unwrap_or(self.c);
     }
@@ -821,27 +1071,18 @@ impl Kernel for Polynomial
         2
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        (self.alpha.abs() * x1.dot(x2) + self.c.abs()).powf(self.d)
+        (self.alpha.abs() * dot(x, y) + self.c.abs()).powf(self.d)
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        let x = x1.dot(x2);
-        let inner_term = self.alpha.abs() * x + self.c.abs();
-
+        let product = dot(x, y);
+        let inner_term = self.alpha.abs() * product + self.c.abs();
         let grad_inner = self.d * inner_term.powf(self.d - 1.);
-        let grad_c = self.c.signum() * grad_inner;
-        let grad_alpha = self.alpha.signum() * x * grad_inner;
-
-        vec![grad_alpha, grad_c]
+        gradient[0] = self.alpha.signum() * product * grad_inner;
+        gradient[1] = self.c.signum() * grad_inner;
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -855,9 +1096,7 @@ impl Kernel for Polynomial
         self.c = parameters[1];
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         // Both terms have the scale of the outputs once they are raised to the power d.
         if let Some(amplitude) = fit_amplitude_square(training_outputs)
@@ -866,6 +1105,103 @@ impl Kernel for Polynomial
             self.alpha = self.c / fit_input_square(training_inputs).unwrap_or(1.);
         }
     }
+}
+
+//-----------------------------------------------
+
+/// A kernel with an amplitude and a length scale, that only depends on the distance between its inputs.
+trait Isotropic
+{
+    /// Computes the similarity of two inputs minus one, from their squared distance.
+    fn similarity_m1(&self, distance_squared: f64) -> f64;
+
+    /// Computes the similarity minus one and its derivative for the length scale.
+    fn similarity_gradient(&self, distance_squared: f64) -> (f64, f64);
+
+    /// Converts a typical distance to a length scale.
+    fn length_scale(distance: f64) -> f64
+    {
+        distance
+    }
+}
+
+/// Implements the `Kernel` trait for an `Isotropic` kernel.
+macro_rules! implement_isotropic_kernel {
+    ($kernel:ident) => {
+        impl Kernel for $kernel
+        {
+            fn nb_parameters(&self) -> usize
+            {
+                2
+            }
+
+            fn kernel(&self, x: &[f64], y: &[f64]) -> f64
+            {
+                self.ampl.abs() * self.similarity_m1(distance_squared(x, y))
+            }
+
+            fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
+            {
+                let (similarity_m1, grad_ls) = self.similarity_gradient(distance_squared(x, y));
+                gradient[0] = self.ampl.abs() * grad_ls;
+                gradient[1] = self.ampl.signum() * similarity_m1;
+            }
+
+            fn constant(&self) -> f64
+            {
+                self.ampl.abs()
+            }
+
+            fn constant_gradient(&self, gradient: &mut [f64])
+            {
+                gradient.copy_from_slice(&[0., self.ampl.signum()]);
+            }
+
+            fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+            {
+                distances_squared(x, inputs, &[], covariances);
+                for covariance in covariances
+                {
+                    *covariance = self.ampl.abs() * self.similarity_m1(*covariance);
+                }
+            }
+
+            fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+            {
+                let (gradients_ls, gradients_ampl) = gradients.split_at_mut(inputs.nrows());
+                distances_squared(x, inputs, &[], gradients_ls);
+                for (gradient_ls, gradient_ampl) in gradients_ls.iter_mut().zip(gradients_ampl)
+                {
+                    let (similarity_m1, grad_ls) = self.similarity_gradient(*gradient_ls);
+                    *gradient_ls = self.ampl.abs() * grad_ls;
+                    *gradient_ampl = self.ampl.signum() * similarity_m1;
+                }
+            }
+
+            fn rescale(&mut self, scale: f64) -> bool
+            {
+                self.ampl *= scale;
+                true
+            }
+
+            fn get_parameters(&self) -> Vec<f64>
+            {
+                vec![self.ls, self.ampl]
+            }
+
+            fn set_parameters(&mut self, parameters: &[f64])
+            {
+                self.ls = parameters[0];
+                self.ampl = parameters[1];
+            }
+
+            fn heuristic_fit(&mut self, training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
+            {
+                self.ls = fit_bandwidth_mean(training_inputs).map_or(self.ls, Self::length_scale);
+                self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+            }
+        }
+    };
 }
 
 //-----------------------------------------------
@@ -918,99 +1254,23 @@ impl Default for SquaredExp
     }
 }
 
-impl Kernel for SquaredExp
+impl Isotropic for SquaredExp
 {
-    fn nb_parameters(&self) -> usize
+    #[inline(always)]
+    fn similarity_m1(&self, distance_squared: f64) -> f64
     {
-        2
+        exp_m1_negative(-distance_squared / (2. * self.ls * self.ls))
     }
 
-    fn is_scalable(&self) -> bool
+    #[inline(always)]
+    fn similarity_gradient(&self, distance_squared: f64) -> (f64, f64)
     {
-        true
-    }
-
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
-    {
-        // Sanitize parameters.
-        let ampl = self.ampl.abs();
-        // Computes kernel.
-        let distance_squared = distance_squared(x1, x2);
-        let x = -distance_squared / (2f64 * self.ls * self.ls);
-        ampl * x.exp()
-    }
-
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
-    {
-        // Sanitize parameters.
-        let ampl = self.ampl.abs();
-        // Compute gradients.
-        let distance_squared = distance_squared(x1, x2);
-        let exponential = (-distance_squared / (2f64 * self.ls * self.ls)).exp();
-        let grad_ls = (distance_squared * ampl * exponential) / self.ls.powi(3);
-        let grad_ampl = self.ampl.signum() * exponential;
-        vec![grad_ls, grad_ampl]
-    }
-
-    fn constant(&self) -> f64
-    {
-        self.ampl.abs()
-    }
-
-    fn constant_gradient(&self) -> Vec<f64>
-    {
-        vec![0., self.ampl.signum()]
-    }
-
-    fn kernel_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                                     x1: &SRowVector<S1>,
-                                                                                     x2: &SRowVector<S2>)
-                                                                                     -> f64
-    {
-        self.ampl.abs() * (-distance_squared(x1, x2) / (2. * self.ls * self.ls)).exp_m1()
-    }
-
-    fn gradient_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                                       x1: &SRowVector<S1>,
-                                                                                       x2: &SRowVector<S2>)
-                                                                                       -> Vec<f64>
-    {
-        let distance_squared = distance_squared(x1, x2);
-        let similarity_minus_one = (-distance_squared / (2. * self.ls * self.ls)).exp_m1();
-        let grad_ls = distance_squared * self.ampl.abs() * (similarity_minus_one + 1.) / self.ls.powi(3);
-        vec![grad_ls, self.ampl.signum() * similarity_minus_one]
-    }
-
-    fn rescale(&mut self, scale: f64)
-    {
-        self.ampl *= scale;
-    }
-
-    fn get_parameters(&self) -> Vec<f64>
-    {
-        vec![self.ls, self.ampl]
-    }
-
-    fn set_parameters(&mut self, parameters: &[f64])
-    {
-        self.ls = parameters[0];
-        self.ampl = parameters[1];
-    }
-
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
-    {
-        self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
-        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+        let (similarity, similarity_m1) = exp_and_exp_m1(-distance_squared / (2. * self.ls * self.ls));
+        (similarity_m1, distance_squared * similarity / (self.ls * self.ls * self.ls))
     }
 }
+
+implement_isotropic_kernel!(SquaredExp);
 
 //-----------------------------------------------
 
@@ -1051,71 +1311,30 @@ impl Default for Exponential
     }
 }
 
-impl Kernel for Exponential
+impl Isotropic for Exponential
 {
-    fn nb_parameters(&self) -> usize
+    #[inline(always)]
+    fn similarity_m1(&self, distance_squared: f64) -> f64
     {
-        2
+        exp_m1_negative(-distance_squared.sqrt() / (2. * self.ls * self.ls))
     }
 
-    fn is_scalable(&self) -> bool
+    #[inline(always)]
+    fn similarity_gradient(&self, distance_squared: f64) -> (f64, f64)
     {
-        true
+        let distance = distance_squared.sqrt();
+        let (similarity, similarity_m1) = exp_and_exp_m1(-distance / (2. * self.ls * self.ls));
+        (similarity_m1, distance * similarity / (self.ls * self.ls * self.ls))
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
-    {
-        // sanitize parameters
-        let ampl = self.ampl.abs();
-        // compute kernel
-        let distance = distance_squared(x1, x2).sqrt();
-        let x = -distance / (2f64 * self.ls * self.ls);
-        ampl * x.exp()
-    }
-
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
-    {
-        // Sanitize parameters.
-        let ampl = self.ampl.abs();
-        // Compute gradients.
-        let distance = distance_squared(x1, x2).sqrt();
-        let exponential = (-distance / (2f64 * self.ls * self.ls)).exp();
-        let grad_ls = (distance * ampl * exponential) / self.ls.powi(3);
-        let grad_ampl = self.ampl.signum() * exponential;
-        vec![grad_ls, grad_ampl]
-    }
-
-    fn rescale(&mut self, scale: f64)
-    {
-        self.ampl *= scale;
-    }
-
-    fn get_parameters(&self) -> Vec<f64>
-    {
-        vec![self.ls, self.ampl]
-    }
-
-    fn set_parameters(&mut self, parameters: &[f64])
-    {
-        self.ls = parameters[0];
-        self.ampl = parameters[1];
-    }
-
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn length_scale(distance: f64) -> f64
     {
         // Two points at this distance have a similarity of exp(-1), as the kernel divides the distance by 2l².
-        self.ls = fit_bandwidth_mean(training_inputs).map_or(self.ls, |distance| (distance / 2.).sqrt());
-        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+        (distance / 2.).sqrt()
     }
 }
+
+implement_isotropic_kernel!(Exponential);
 
 //-----------------------------------------------
 
@@ -1156,72 +1375,23 @@ impl Default for Matern1
     }
 }
 
-impl Kernel for Matern1
+impl Isotropic for Matern1
 {
-    fn nb_parameters(&self) -> usize
+    #[inline(always)]
+    fn similarity_m1(&self, distance_squared: f64) -> f64
     {
-        2
+        matern1_m1(limit_scaled_distance((3. * distance_squared).sqrt() / self.ls.abs()))
     }
 
-    fn is_scalable(&self) -> bool
+    #[inline(always)]
+    fn similarity_gradient(&self, distance_squared: f64) -> (f64, f64)
     {
-        true
-    }
-
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
-    {
-        // sanitize parameters
-        let ampl = self.ampl.abs();
-        let l = self.ls.abs();
-        // compute kernel
-        let distance = distance_squared(x1, x2).sqrt();
-        let x = (3f64).sqrt() * distance / l;
-        ampl * (1f64 + x) * (-x).exp()
-    }
-
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
-    {
-        // Sanitize parameters.
-        let ampl = self.ampl.abs();
-        let l = self.ls.abs();
-        // Compute gradient.
-        let distance = distance_squared(x1, x2).sqrt();
-        let x = 3f64.sqrt() * distance / l;
-        let grad_ls = (3. * ampl * distance.powi(2) * (-x).exp()) / (self.ls.powi(3));
-        let grad_ampl = self.ampl.signum() * (1. + x) * (-x).exp();
-        vec![grad_ls, grad_ampl]
-    }
-
-    fn rescale(&mut self, scale: f64)
-    {
-        self.ampl *= scale;
-    }
-
-    fn get_parameters(&self) -> Vec<f64>
-    {
-        vec![self.ls, self.ampl]
-    }
-
-    fn set_parameters(&mut self, parameters: &[f64])
-    {
-        self.ls = parameters[0];
-        self.ampl = parameters[1];
-    }
-
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
-    {
-        self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
-        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+        let x = limit_scaled_distance((3. * distance_squared).sqrt() / self.ls.abs());
+        (matern1_m1(x), x * x * exp_and_exp_m1(-x).0 / self.ls)
     }
 }
+
+implement_isotropic_kernel!(Matern1);
 
 //-----------------------------------------------
 
@@ -1262,102 +1432,23 @@ impl Default for Matern2
     }
 }
 
-impl Kernel for Matern2
+impl Isotropic for Matern2
 {
-    fn nb_parameters(&self) -> usize
+    #[inline(always)]
+    fn similarity_m1(&self, distance_squared: f64) -> f64
     {
-        2
+        matern2_m1(limit_scaled_distance((5. * distance_squared).sqrt() / self.ls.abs()))
     }
 
-    fn is_scalable(&self) -> bool
+    #[inline(always)]
+    fn similarity_gradient(&self, distance_squared: f64) -> (f64, f64)
     {
-        true
-    }
-
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
-    {
-        // sanitize parameters
-        let ampl = self.ampl.abs();
-        let l = self.ls.abs();
-        // compute kernel
-        let distance = distance_squared(x1, x2).sqrt();
-        let x = (5f64).sqrt() * distance / l;
-        ampl * (1f64 + x + (5f64 * distance * distance) / (3f64 * l * l)) * (-x).exp()
-    }
-
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
-    {
-        // Sanitize parameters.
-        let ampl = self.ampl.abs();
-        let l = self.ls.abs();
-        // Compute gradient.
-        let distance = distance_squared(x1, x2).sqrt();
-        let x = (5f64).sqrt() * distance / l;
-        let grad_ls = ampl * x.powi(2) * (1f64 + x) * (-x).exp() / (3f64 * self.ls);
-        let grad_ampl =
-            self.ampl.signum() * (1f64 + x + (5f64 * distance * distance) / (3f64 * l * l)) * (-x).exp();
-        vec![grad_ls, grad_ampl]
-    }
-
-    fn constant(&self) -> f64
-    {
-        self.ampl.abs()
-    }
-
-    fn constant_gradient(&self) -> Vec<f64>
-    {
-        vec![0., self.ampl.signum()]
-    }
-
-    fn kernel_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                                     x1: &SRowVector<S1>,
-                                                                                     x2: &SRowVector<S2>)
-                                                                                     -> f64
-    {
-        let x = (5. * distance_squared(x1, x2)).sqrt() / self.ls.abs();
-        self.ampl.abs() * matern2_minus_one(x)
-    }
-
-    fn gradient_without_constant<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                                       x1: &SRowVector<S1>,
-                                                                                       x2: &SRowVector<S2>)
-                                                                                       -> Vec<f64>
-    {
-        let x = (5. * distance_squared(x1, x2)).sqrt() / self.ls.abs();
-        let grad_ls = self.ampl.abs() * x * x * (1. + x) * (-x).exp() / (3. * self.ls);
-        vec![grad_ls, self.ampl.signum() * matern2_minus_one(x)]
-    }
-
-    fn rescale(&mut self, scale: f64)
-    {
-        self.ampl *= scale;
-    }
-
-    fn get_parameters(&self) -> Vec<f64>
-    {
-        vec![self.ls, self.ampl]
-    }
-
-    fn set_parameters(&mut self, parameters: &[f64])
-    {
-        self.ls = parameters[0];
-        self.ampl = parameters[1];
-    }
-
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
-    {
-        self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
-        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+        let x = limit_scaled_distance((5. * distance_squared).sqrt() / self.ls.abs());
+        (matern2_m1(x), x * x * (1. + x) * exp_and_exp_m1(-x).0 / (3. * self.ls))
     }
 }
+
+implement_isotropic_kernel!(Matern2);
 
 //-----------------------------------------------
 
@@ -1410,24 +1501,17 @@ impl Kernel for HyperTan
         2
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        (self.alpha * x1.dot(x2) + self.c).tanh()
+        (self.alpha * dot(x, y) + self.c).tanh()
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        let x = x1.dot(x2);
-        let grad_c = 1. / (self.alpha * x + self.c).cosh().powi(2);
-        let grad_alpha = x * grad_c;
-
-        vec![grad_alpha, grad_c]
+        let product = dot(x, y);
+        let grad_c = 1. / (self.alpha * product + self.c).cosh().powi(2);
+        gradient[0] = product * grad_c;
+        gradient[1] = grad_c;
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -1484,62 +1568,27 @@ impl Default for InverseMultiquadric
     }
 }
 
-impl Kernel for InverseMultiquadric
+impl Isotropic for InverseMultiquadric
 {
-    fn nb_parameters(&self) -> usize
+    #[inline(always)]
+    fn similarity_m1(&self, distance_squared: f64) -> f64
     {
-        2
+        // formula: 1/sqrt(1+x) - 1 = -x / (sqrt(1+x) * (1 + sqrt(1+x)))
+        let x = limit_distance_squared(distance_squared / (self.ls * self.ls));
+        let root = (1. + x).sqrt();
+        -(x / root) / (1. + root)
     }
 
-    fn is_scalable(&self) -> bool
+    #[inline(always)]
+    fn similarity_gradient(&self, distance_squared: f64) -> (f64, f64)
     {
-        true
-    }
-
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
-    {
-        self.ampl.abs() / (1. + distance_squared(x1, x2) / self.ls.powi(2)).sqrt()
-    }
-
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
-    {
-        let distance_squared = distance_squared(x1, x2);
-        let base = 1. / (1. + distance_squared / self.ls.powi(2)).sqrt();
-        let grad_ls = self.ampl.abs() * base.powi(3) * distance_squared / self.ls.powi(3);
-        let grad_ampl = self.ampl.signum() * base;
-        vec![grad_ls, grad_ampl]
-    }
-
-    fn rescale(&mut self, scale: f64)
-    {
-        self.ampl *= scale;
-    }
-
-    fn get_parameters(&self) -> Vec<f64>
-    {
-        vec![self.ls, self.ampl]
-    }
-
-    fn set_parameters(&mut self, parameters: &[f64])
-    {
-        self.ls = parameters[0];
-        self.ampl = parameters[1];
-    }
-
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
-    {
-        self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
-        self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
+        let x = limit_distance_squared(distance_squared / (self.ls * self.ls));
+        let similarity_m1 = self.similarity_m1(distance_squared);
+        (similarity_m1, x / (1. + x) / (1. + x).sqrt() / self.ls)
     }
 }
+
+implement_isotropic_kernel!(InverseMultiquadric);
 
 //-----------------------------------------------
 
@@ -1590,45 +1639,44 @@ impl Kernel for RationalQuadratic
         3
     }
 
-    fn is_scalable(&self) -> bool
-    {
-        true
-    }
-
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
         // The minimum avoids a division by zero, the kernel is constant if alpha is zero.
         let alpha = self.alpha.abs().max(1e-100);
-        let x = distance_squared(x1, x2) / (2. * self.ls.powi(2) * alpha);
-        // Equal to (1 + x)^-alpha, without the rounding errors of 1 + x that a large alpha amplifies.
-        self.ampl.abs() * (-alpha * x.ln_1p()).exp()
+        let base = distance_squared(x, y) / (2. * self.ls.powi(2) * alpha);
+        // Equal to (1 + base)^-alpha - 1, without the rounding errors of 1 + base that a large alpha amplifies.
+        self.ampl.abs() * exp_m1_negative(-alpha * base.ln_1p())
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
         // Sanitize parameters.
         let alpha = self.alpha.abs();
         // Compute gradient.
-        let distance_squared = distance_squared(x1, x2);
-        let x = distance_squared / (2. * self.ls.powi(2) * alpha);
-        let log_term = x.ln_1p();
-        let power = (-alpha * log_term).exp();
-        let kernel = self.ampl.abs() * power;
-        let grad_alpha = self.alpha.signum() * kernel * (x / (1. + x) - log_term);
-        let grad_ls = kernel * distance_squared / ((1. + x) * self.ls.powi(3));
-        let grad_ampl = self.ampl.signum() * power;
-        vec![grad_alpha, grad_ls, grad_ampl]
+        let distance_squared = distance_squared(x, y);
+        let base = distance_squared / (2. * self.ls.powi(2) * alpha);
+        let log_term = base.ln_1p();
+        let (similarity, similarity_m1) = exp_and_exp_m1(-alpha * log_term);
+        let kernel = self.ampl.abs() * similarity;
+        gradient[0] = self.alpha.signum() * kernel * (base / (1. + base) - log_term);
+        gradient[1] = kernel * distance_squared / ((1. + base) * self.ls.powi(3));
+        gradient[2] = self.ampl.signum() * similarity_m1;
     }
 
-    fn rescale(&mut self, scale: f64)
+    fn constant(&self) -> f64
+    {
+        self.ampl.abs()
+    }
+
+    fn constant_gradient(&self, gradient: &mut [f64])
+    {
+        gradient.copy_from_slice(&[0., 0., self.ampl.signum()]);
+    }
+
+    fn rescale(&mut self, scale: f64) -> bool
     {
         self.ampl *= scale;
+        true
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -1643,9 +1691,7 @@ impl Kernel for RationalQuadratic
         self.ampl = parameters[2];
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         self.ls = fit_bandwidth_mean(training_inputs).unwrap_or(self.ls);
         self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
@@ -1696,30 +1742,30 @@ impl Kernel for Constant
         1
     }
 
-    fn is_scalable(&self) -> bool
+    fn kernel(&self, _x: &[f64], _y: &[f64]) -> f64
     {
-        true
+        0.
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    _x1: &SRowVector<S1>,
-                                                                    _x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn gradient(&self, _x: &[f64], _y: &[f64], gradient: &mut [f64])
+    {
+        gradient[0] = 0.;
+    }
+
+    fn constant(&self) -> f64
     {
         self.ampl.abs()
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      _x1: &SRowVector<S1>,
-                                                                      _x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn constant_gradient(&self, gradient: &mut [f64])
     {
-        vec![self.ampl.signum()]
+        gradient[0] = self.ampl.signum();
     }
 
-    fn rescale(&mut self, scale: f64)
+    fn rescale(&mut self, scale: f64) -> bool
     {
         self.ampl *= scale;
+        true
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -1732,9 +1778,7 @@ impl Kernel for Constant
         self.ampl = parameters[0];
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            _training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, _training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
@@ -1795,48 +1839,45 @@ impl Kernel for Periodic
         3
     }
 
-    fn is_scalable(&self) -> bool
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        true
+        let sum: f64 =
+            x.iter().zip(y).map(|(a, b)| (std::f64::consts::PI * (a - b) / self.period).sin().powi(2)).sum();
+        self.ampl.abs() * exp_m1_negative(-2. * sum / self.ls.powi(2))
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
-    {
-        let sum: f64 = x1.iter()
-                         .zip(x2.iter())
-                         .map(|(a, b)| (std::f64::consts::PI * (a - b) / self.period).sin().powi(2))
-                         .sum();
-        self.ampl.abs() * (-2. * sum / self.ls.powi(2)).exp()
-    }
-
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
         let mut sum = 0.;
         let mut sum_period = 0.;
-        for (a, b) in x1.iter().zip(x2.iter())
+        for (a, b) in x.iter().zip(y)
         {
             let angle = std::f64::consts::PI * (a - b) / self.period;
             let (sin, cos) = angle.sin_cos();
             sum += sin * sin;
             sum_period += angle * sin * cos;
         }
-        let exponential = (-2. * sum / self.ls.powi(2)).exp();
-        let kernel = self.ampl.abs() * exponential;
-        let grad_ls = kernel * 4. * sum / self.ls.powi(3);
-        let grad_period = kernel * 4. * sum_period / (self.ls.powi(2) * self.period);
-        let grad_ampl = self.ampl.signum() * exponential;
-        vec![grad_ls, grad_period, grad_ampl]
+        let (similarity, similarity_m1) = exp_and_exp_m1(-2. * sum / self.ls.powi(2));
+        let kernel = self.ampl.abs() * similarity;
+        gradient[0] = kernel * 4. * sum / self.ls.powi(3);
+        gradient[1] = kernel * 4. * sum_period / (self.ls.powi(2) * self.period);
+        gradient[2] = self.ampl.signum() * similarity_m1;
     }
 
-    fn rescale(&mut self, scale: f64)
+    fn constant(&self) -> f64
+    {
+        self.ampl.abs()
+    }
+
+    fn constant_gradient(&self, gradient: &mut [f64])
+    {
+        gradient.copy_from_slice(&[0., 0., self.ampl.signum()]);
+    }
+
+    fn rescale(&mut self, scale: f64) -> bool
     {
         self.ampl *= scale;
+        true
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -1851,9 +1892,7 @@ impl Kernel for Periodic
         self.ampl = parameters[2];
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            _training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, _training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
@@ -1904,6 +1943,24 @@ impl Default for GaussianArd
     }
 }
 
+impl GaussianArd
+{
+    /// Computes the similarity of two inputs minus one, from their scaled squared distance.
+    #[inline(always)]
+    fn similarity_m1(distance_squared: f64) -> f64
+    {
+        exp_m1_negative(-distance_squared / 2.)
+    }
+
+    /// Computes the similarity minus one and `-2` times its derivative for the scaled squared distance.
+    #[inline(always)]
+    fn similarity_gradient(distance_squared: f64) -> (f64, f64)
+    {
+        let (similarity, similarity_m1) = exp_and_exp_m1(-distance_squared / 2.);
+        (similarity_m1, similarity)
+    }
+}
+
 impl Kernel for GaussianArd
 {
     fn nb_parameters(&self) -> usize
@@ -1911,39 +1968,72 @@ impl Kernel for GaussianArd
         self.ls.len() + 1
     }
 
-    fn is_scalable(&self) -> bool
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        true
+        check_length_scales(x, &self.ls);
+        self.ampl.abs() * Self::similarity_m1(scaled_distance_squared(x, y, &self.ls))
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        self.ampl.abs() * (-scaled_distance_squared(x1, x2, &self.ls) / 2.).exp()
-    }
-
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
-    {
-        let exponential = (-scaled_distance_squared(x1, x2, &self.ls) / 2.).exp();
-        let factor = self.ampl.abs() * exponential;
-        let grad_ampl = self.ampl.signum() * exponential;
+        check_length_scales(x, &self.ls);
+        let (similarity_m1, factor) = Self::similarity_gradient(scaled_distance_squared(x, y, &self.ls));
         // d(r²)/d(l_i) = -2 (x_i-y_i)² / l_i³
-        x1.iter()
-          .zip(x2.iter())
-          .zip(&self.ls)
-          .map(|((a, b), l)| factor * (a - b) * (a - b) / l.powi(3))
-          .chain([grad_ampl])
-          .collect()
+        for (((g, l), a), b) in gradient.iter_mut().zip(&self.ls).zip(x).zip(y)
+        {
+            *g = self.ampl.abs() * factor * (a - b) * (a - b) / l.powi(3);
+        }
+        gradient[self.ls.len()] = self.ampl.signum() * similarity_m1;
     }
 
-    fn rescale(&mut self, scale: f64)
+    fn constant(&self) -> f64
+    {
+        self.ampl.abs()
+    }
+
+    fn constant_gradient(&self, gradient: &mut [f64])
+    {
+        gradient.fill(0.);
+        gradient[self.ls.len()] = self.ampl.signum();
+    }
+
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        check_length_scales(x, &self.ls);
+        distances_squared(x, inputs, &self.ls, covariances);
+        for covariance in covariances
+        {
+            *covariance = self.ampl.abs() * Self::similarity_m1(*covariance);
+        }
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        check_length_scales(x, &self.ls);
+        let (gradients_ls, gradients_ampl) = gradients.split_at_mut(self.ls.len() * inputs.nrows());
+        let mut factors = vec![0.; inputs.nrows()];
+        distances_squared(x, inputs, &self.ls, &mut factors);
+        for (factor, gradient_ampl) in factors.iter_mut().zip(gradients_ampl)
+        {
+            let (similarity_m1, similarity_factor) = Self::similarity_gradient(*factor);
+            *factor = self.ampl.abs() * similarity_factor;
+            *gradient_ampl = self.ampl.signum() * similarity_m1;
+        }
+        let nb_inputs = inputs.nrows().max(1);
+        for (column, gradients) in gradients_ls.chunks_exact_mut(nb_inputs).enumerate()
+        {
+            let (a, cube) = (x[column], self.ls[column].powi(3));
+            for ((gradient, factor), b) in gradients.iter_mut().zip(&factors).zip(inputs.column(column))
+            {
+                *gradient = factor * (a - b) * (a - b) / cube;
+            }
+        }
+    }
+
+    fn rescale(&mut self, scale: f64) -> bool
     {
         self.ampl *= scale;
+        true
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -1958,9 +2048,7 @@ impl Kernel for GaussianArd
         self.ampl = *ampl;
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         self.ls = fit_bandwidth_per_dimension(training_inputs);
         self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
@@ -2012,6 +2100,24 @@ impl Default for Matern2Ard
     }
 }
 
+impl Matern2Ard
+{
+    /// Computes the similarity of two inputs minus one, from their scaled squared distance.
+    #[inline(always)]
+    fn similarity_m1(distance_squared: f64) -> f64
+    {
+        matern2_m1(limit_scaled_distance((5. * distance_squared).sqrt()))
+    }
+
+    /// Computes the similarity minus one and `-2` times its derivative for the scaled squared distance.
+    #[inline(always)]
+    fn similarity_gradient(distance_squared: f64) -> (f64, f64)
+    {
+        let x = limit_scaled_distance((5. * distance_squared).sqrt());
+        (matern2_m1(x), 5. / 3. * (1. + x) * exp_and_exp_m1(-x).0)
+    }
+}
+
 impl Kernel for Matern2Ard
 {
     fn nb_parameters(&self) -> usize
@@ -2019,41 +2125,72 @@ impl Kernel for Matern2Ard
         self.ls.len() + 1
     }
 
-    fn is_scalable(&self) -> bool
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        true
+        check_length_scales(x, &self.ls);
+        self.ampl.abs() * Self::similarity_m1(scaled_distance_squared(x, y, &self.ls))
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        let x = (5. * scaled_distance_squared(x1, x2, &self.ls)).sqrt();
-        self.ampl.abs() * (1. + x + x * x / 3.) * (-x).exp()
-    }
-
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
-    {
-        let x = (5. * scaled_distance_squared(x1, x2, &self.ls)).sqrt();
-        let exponential = (-x).exp();
-        let factor = self.ampl.abs() * 5. / 3. * (1. + x) * exponential;
-        let grad_ampl = self.ampl.signum() * (1. + x + x * x / 3.) * exponential;
+        check_length_scales(x, &self.ls);
+        let (similarity_m1, factor) = Self::similarity_gradient(scaled_distance_squared(x, y, &self.ls));
         // d(r²)/d(l_i) = -2 (x_i-y_i)² / l_i³
-        x1.iter()
-          .zip(x2.iter())
-          .zip(&self.ls)
-          .map(|((a, b), l)| factor * (a - b) * (a - b) / l.powi(3))
-          .chain([grad_ampl])
-          .collect()
+        for (((g, l), a), b) in gradient.iter_mut().zip(&self.ls).zip(x).zip(y)
+        {
+            *g = self.ampl.abs() * factor * (a - b) * (a - b) / l.powi(3);
+        }
+        gradient[self.ls.len()] = self.ampl.signum() * similarity_m1;
     }
 
-    fn rescale(&mut self, scale: f64)
+    fn constant(&self) -> f64
+    {
+        self.ampl.abs()
+    }
+
+    fn constant_gradient(&self, gradient: &mut [f64])
+    {
+        gradient.fill(0.);
+        gradient[self.ls.len()] = self.ampl.signum();
+    }
+
+    fn kernel_batch(&self, x: &[f64], inputs: &Inputs, covariances: &mut [f64])
+    {
+        check_length_scales(x, &self.ls);
+        distances_squared(x, inputs, &self.ls, covariances);
+        for covariance in covariances
+        {
+            *covariance = self.ampl.abs() * Self::similarity_m1(*covariance);
+        }
+    }
+
+    fn gradient_batch(&self, x: &[f64], inputs: &Inputs, gradients: &mut [f64])
+    {
+        check_length_scales(x, &self.ls);
+        let (gradients_ls, gradients_ampl) = gradients.split_at_mut(self.ls.len() * inputs.nrows());
+        let mut factors = vec![0.; inputs.nrows()];
+        distances_squared(x, inputs, &self.ls, &mut factors);
+        for (factor, gradient_ampl) in factors.iter_mut().zip(gradients_ampl)
+        {
+            let (similarity_m1, similarity_factor) = Self::similarity_gradient(*factor);
+            *factor = self.ampl.abs() * similarity_factor;
+            *gradient_ampl = self.ampl.signum() * similarity_m1;
+        }
+        let nb_inputs = inputs.nrows().max(1);
+        for (column, gradients) in gradients_ls.chunks_exact_mut(nb_inputs).enumerate()
+        {
+            let (a, cube) = (x[column], self.ls[column].powi(3));
+            for ((gradient, factor), b) in gradients.iter_mut().zip(&factors).zip(inputs.column(column))
+            {
+                *gradient = factor * (a - b) * (a - b) / cube;
+            }
+        }
+    }
+
+    fn rescale(&mut self, scale: f64) -> bool
     {
         self.ampl *= scale;
+        true
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -2068,9 +2205,7 @@ impl Kernel for Matern2Ard
         self.ampl = *ampl;
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         self.ls = fit_bandwidth_per_dimension(training_inputs);
         self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
@@ -2130,49 +2265,38 @@ impl Kernel for NeuralNetwork
         3
     }
 
-    fn is_scalable(&self) -> bool
-    {
-        true
-    }
-
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
         let (bias, weight) = (self.bias.abs(), self.weight.abs());
-        let product = 2. * (bias + weight * x1.dot(x2));
-        let d1 = 1. + 2. * (bias + weight * x1.norm_squared());
-        let d2 = 1. + 2. * (bias + weight * x2.norm_squared());
+        let product = 2. * (bias + weight * dot(x, y));
+        let d1 = 1. + 2. * (bias + weight * dot(x, x));
+        let d2 = 1. + 2. * (bias + weight * dot(y, y));
         // Rounding errors can give a sine that is slightly above one.
         let sine = (product / (d1 * d2).sqrt()).clamp(-1., 1.);
         self.ampl.abs() * std::f64::consts::FRAC_2_PI * sine.asin()
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
         let (bias, weight) = (self.bias.abs(), self.weight.abs());
-        let (x12, x11, x22) = (x1.dot(x2), x1.norm_squared(), x2.norm_squared());
-        let product = 2. * (bias + weight * x12);
-        let d1 = 1. + 2. * (bias + weight * x11);
-        let d2 = 1. + 2. * (bias + weight * x22);
+        let (xy, xx, yy) = (dot(x, y), dot(x, x), dot(y, y));
+        let product = 2. * (bias + weight * xy);
+        let d1 = 1. + 2. * (bias + weight * xx);
+        let d2 = 1. + 2. * (bias + weight * yy);
         let norm = (d1 * d2).sqrt();
         let sine = (product / norm).clamp(-1., 1.);
         // d(asin(sine)) = d(sine) / sqrt(1 - sine²)
         let cosine = (1. - sine * sine).max(f64::EPSILON).sqrt();
         let factor = self.ampl.abs() * std::f64::consts::FRAC_2_PI / (norm * cosine);
-        let grad_bias = self.bias.signum() * factor * (2. - product * (1. / d1 + 1. / d2));
-        let grad_weight = self.weight.signum() * factor * (2. * x12 - product * (x11 / d1 + x22 / d2));
-        let grad_ampl = self.ampl.signum() * std::f64::consts::FRAC_2_PI * sine.asin();
-        vec![grad_bias, grad_weight, grad_ampl]
+        gradient[0] = self.bias.signum() * factor * (2. - product * (1. / d1 + 1. / d2));
+        gradient[1] = self.weight.signum() * factor * (2. * xy - product * (xx / d1 + yy / d2));
+        gradient[2] = self.ampl.signum() * std::f64::consts::FRAC_2_PI * sine.asin();
     }
 
-    fn rescale(&mut self, scale: f64)
+    fn rescale(&mut self, scale: f64) -> bool
     {
         self.ampl *= scale;
+        true
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -2187,9 +2311,7 @@ impl Kernel for NeuralNetwork
         self.ampl = parameters[2];
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         // Large variances let the kernel start with sudden changes.
         self.bias = 10.;
@@ -2241,11 +2363,9 @@ impl Default for Hamming
 }
 
 /// Counts the dimensions that are different.
-fn nb_differences<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(x1: &SRowVector<S1>,
-                                                                        x2: &SRowVector<S2>)
-                                                                        -> f64
+fn nb_differences(x: &[f64], y: &[f64]) -> f64
 {
-    x1.iter().zip(x2.iter()).filter(|(a, b)| a != b).count() as f64
+    x.iter().zip(y).filter(|(a, b)| a != b).count() as f64
 }
 
 impl Kernel for Hamming
@@ -2255,34 +2375,33 @@ impl Kernel for Hamming
         2
     }
 
-    fn is_scalable(&self) -> bool
+    fn kernel(&self, x: &[f64], y: &[f64]) -> f64
     {
-        true
+        self.ampl.abs() * exp_m1_negative(-nb_differences(x, y) / self.ls.abs())
     }
 
-    fn kernel<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                    x1: &SRowVector<S1>,
-                                                                    x2: &SRowVector<S2>)
-                                                                    -> f64
+    fn gradient(&self, x: &[f64], y: &[f64], gradient: &mut [f64])
     {
-        self.ampl.abs() * (-nb_differences(x1, x2) / self.ls.abs()).exp()
+        let nb_differences = nb_differences(x, y);
+        let (similarity, similarity_m1) = exp_and_exp_m1(-nb_differences / self.ls.abs());
+        gradient[0] = self.ls.signum() * self.ampl.abs() * similarity * nb_differences / self.ls.powi(2);
+        gradient[1] = self.ampl.signum() * similarity_m1;
     }
 
-    fn gradient<S1: Storage<f64, U1, Dyn>, S2: Storage<f64, U1, Dyn>>(&self,
-                                                                      x1: &SRowVector<S1>,
-                                                                      x2: &SRowVector<S2>)
-                                                                      -> Vec<f64>
+    fn constant(&self) -> f64
     {
-        let nb_differences = nb_differences(x1, x2);
-        let exponential = (-nb_differences / self.ls.abs()).exp();
-        let grad_ls = self.ls.signum() * self.ampl.abs() * exponential * nb_differences / self.ls.powi(2);
-        let grad_ampl = self.ampl.signum() * exponential;
-        vec![grad_ls, grad_ampl]
+        self.ampl.abs()
     }
 
-    fn rescale(&mut self, scale: f64)
+    fn constant_gradient(&self, gradient: &mut [f64])
+    {
+        gradient.copy_from_slice(&[0., self.ampl.signum()]);
+    }
+
+    fn rescale(&mut self, scale: f64) -> bool
     {
         self.ampl *= scale;
+        true
     }
 
     fn get_parameters(&self) -> Vec<f64>
@@ -2296,9 +2415,7 @@ impl Kernel for Hamming
         self.ampl = parameters[1];
     }
 
-    fn heuristic_fit<SM: Storage<f64, Dyn, Dyn>, SV: Storage<f64, Dyn, U1>>(&mut self,
-                                                                            _training_inputs: &SMatrix<SM>,
-                                                                            training_outputs: &SVector<SV>)
+    fn heuristic_fit(&mut self, _training_inputs: &DMatrix<f64>, training_outputs: &DVector<f64>)
     {
         self.ampl = fit_amplitude_var(training_outputs).unwrap_or(self.ampl);
     }
@@ -2308,8 +2425,23 @@ impl Kernel for Hamming
 mod tests
 {
     use super::*;
-    use crate::algebra::make_covariance_matrix;
-    use nalgebra::{DMatrix, RowDVector};
+
+    /// Computes the covariance between two inputs.
+    fn covariance<K: Kernel>(kernel: &K, x: &[f64], y: &[f64]) -> f64
+    {
+        kernel.constant() + kernel.kernel(x, y)
+    }
+
+    /// Computes the gradient of the covariance between two inputs.
+    fn covariance_gradient<K: Kernel>(kernel: &K, x: &[f64], y: &[f64]) -> Vec<f64>
+    {
+        let nb_parameters = kernel.nb_parameters();
+        let (mut gradient, mut constant_gradient) =
+            (vec![f64::NAN; nb_parameters], vec![f64::NAN; nb_parameters]);
+        kernel.gradient(x, y, &mut gradient);
+        kernel.constant_gradient(&mut constant_gradient);
+        gradient.iter().zip(constant_gradient).map(|(g, c)| g + c).collect()
+    }
 
     /// Compares the gradient of a kernel with central differences.
     fn check_gradient<K: Kernel>(name: &str, mut kernel: K)
@@ -2319,11 +2451,11 @@ mod tests
         assert_eq!(parameters.len(), kernel.nb_parameters(), "{name}: wrong number of parameters");
 
         // The dot products stay positive to keep the polynomial kernel defined.
-        let x1 = RowDVector::from_vec(vec![0.5, 1.0]);
+        let x1 = vec![0.5, 1.0];
         for offset in [0.0, 0.5, 1.0, 2.0]
         {
-            let x2 = RowDVector::from_vec(vec![0.5 + offset, 1.0]);
-            let gradient = kernel.gradient(&x1, &x2);
+            let x2 = vec![0.5 + offset, 1.0];
+            let gradient = covariance_gradient(&kernel, &x1, &x2);
             assert_eq!(gradient.len(), parameters.len(), "{name}: wrong gradient size");
 
             for (p, &grad) in gradient.iter().enumerate()
@@ -2331,10 +2463,10 @@ mod tests
                 let mut shifted = parameters.clone();
                 shifted[p] = parameters[p] + step;
                 kernel.set_parameters(&shifted);
-                let above = kernel.kernel(&x1, &x2);
+                let above = covariance(&kernel, &x1, &x2);
                 shifted[p] = parameters[p] - step;
                 kernel.set_parameters(&shifted);
-                let below = kernel.kernel(&x1, &x2);
+                let below = covariance(&kernel, &x1, &x2);
                 kernel.set_parameters(&parameters);
 
                 let expected = (above - below) / (2. * step);
@@ -2361,8 +2493,8 @@ mod tests
     #[test]
     fn polynomial_gradient_is_finite_at_zero()
     {
-        let zero = RowDVector::from_vec(vec![0.0]);
-        assert_eq!(Polynomial::new(1.0, 0.0, 1.0).gradient(&zero, &zero), vec![0.0, 1.0]);
+        let zero = vec![0.0];
+        assert_eq!(covariance_gradient(&Polynomial::new(1.0, 0.0, 1.0), &zero, &zero), vec![0.0, 1.0]);
     }
 
     // The users can set a negative length scale or amplitude.
@@ -2442,41 +2574,41 @@ mod tests
     #[test]
     fn ard_kernels_match_the_kernels_with_a_single_length_scale()
     {
-        let x1 = RowDVector::from_vec(vec![0.5, 1.0]);
-        let x2 = RowDVector::from_vec(vec![1.5, -0.3]);
-        let gaussian = Gaussian::new(1.3, 0.7).kernel(&x1, &x2);
-        assert!((GaussianArd::new(vec![1.3, 1.3], 0.7).kernel(&x1, &x2) - gaussian).abs() < 1e-12);
-        let matern = Matern2::new(1.3, 0.7).kernel(&x1, &x2);
-        assert!((Matern2Ard::new(vec![1.3, 1.3], 0.7).kernel(&x1, &x2) - matern).abs() < 1e-12);
+        let x1 = vec![0.5, 1.0];
+        let x2 = vec![1.5, -0.3];
+        let gaussian = covariance(&Gaussian::new(1.3, 0.7), &x1, &x2);
+        assert!((covariance(&GaussianArd::new(vec![1.3, 1.3], 0.7), &x1, &x2) - gaussian).abs() < 1e-12);
+        let matern = covariance(&Matern2::new(1.3, 0.7), &x1, &x2);
+        assert!((covariance(&Matern2Ard::new(vec![1.3, 1.3], 0.7), &x1, &x2) - matern).abs() < 1e-12);
     }
 
     #[test]
     #[should_panic(expected = "more length scales")]
     fn ard_kernels_reject_extra_length_scales()
     {
-        let x = RowDVector::from_vec(vec![0.5]);
-        GaussianArd::new(vec![1.0, 2.0], 1.0).gradient(&x, &x);
+        let x = vec![0.5];
+        covariance_gradient(&GaussianArd::new(vec![1.0, 2.0], 1.0), &x, &x);
     }
 
     #[test]
     fn inverse_multiquadric_is_a_rational_quadratic()
     {
-        let x1 = RowDVector::from_vec(vec![0.5, 1.0]);
-        let x2 = RowDVector::from_vec(vec![1.5, -0.3]);
-        let expected = RationalQuadratic::new(0.5, 1.3, 0.7).kernel(&x1, &x2);
-        assert!((InverseMultiquadric::new(1.3, 0.7).kernel(&x1, &x2) - expected).abs() < 1e-12);
+        let x1 = vec![0.5, 1.0];
+        let x2 = vec![1.5, -0.3];
+        let expected = covariance(&RationalQuadratic::new(0.5, 1.3, 0.7), &x1, &x2);
+        assert!((covariance(&InverseMultiquadric::new(1.3, 0.7), &x1, &x2) - expected).abs() < 1e-12);
     }
 
     #[test]
     fn rational_quadratic_accepts_extreme_alphas()
     {
-        let x1 = RowDVector::from_vec(vec![0.5, 1.0]);
-        let x2 = RowDVector::from_vec(vec![1.5, -0.3]);
-        let expected = SquaredExp::new(1.3, 0.7).kernel(&x1, &x2);
-        assert!((RationalQuadratic::new(1e12, 1.3, 0.7).kernel(&x1, &x2) - expected).abs() < 1e-10);
+        let x1 = vec![0.5, 1.0];
+        let x2 = vec![1.5, -0.3];
+        let expected = covariance(&SquaredExp::new(1.3, 0.7), &x1, &x2);
+        assert!((covariance(&RationalQuadratic::new(1e12, 1.3, 0.7), &x1, &x2) - expected).abs() < 1e-10);
         for x in [&x1, &x2]
         {
-            assert!((RationalQuadratic::new(0., 1.3, 0.7).kernel(&x1, x) - 0.7).abs() < 1e-12);
+            assert!((covariance(&RationalQuadratic::new(0., 1.3, 0.7), &x1, x) - 0.7).abs() < 1e-12);
         }
     }
 
@@ -2484,11 +2616,11 @@ mod tests
     {
         for distance in [1e80, 1e160, 1e300]
         {
-            let x1 = RowDVector::from_vec(vec![0.0, 0.0]);
-            let x2 = RowDVector::from_vec(vec![distance, 0.0]);
-            let value = kernel.kernel(&x1, &x2);
+            let x1 = vec![0.0, 0.0];
+            let x2 = vec![distance, 0.0];
+            let value = covariance(&kernel, &x1, &x2);
             assert!((0.0..1e-3).contains(&value), "{name}: {value} at distance {distance}");
-            let gradient = kernel.gradient(&x1, &x2);
+            let gradient = covariance_gradient(&kernel, &x1, &x2);
             assert!(gradient.iter().all(|g| g.is_finite()),
                     "{name}: gradient {gradient:?} at distance {distance}");
         }
@@ -2511,10 +2643,10 @@ mod tests
     fn neural_network_supports_large_weights()
     {
         let kernel = NeuralNetwork::new(0.15501991773399001, 823701562465083.0, 0.7);
-        let x1 = RowDVector::from_vec(vec![3.56051165117107]);
-        let x2 = RowDVector::from_vec(vec![3.560511654731582]);
-        assert!((kernel.kernel(&x1, &x2) - 0.7).abs() < 1e-6);
-        assert!(kernel.gradient(&x1, &x2).iter().all(|g| g.is_finite()));
+        let x1 = vec![3.56051165117107];
+        let x2 = vec![3.560511654731582];
+        assert!((covariance(&kernel, &x1, &x2) - 0.7).abs() < 1e-6);
+        assert!(covariance_gradient(&kernel, &x1, &x2).iter().all(|g| g.is_finite()));
     }
 
     /// A covariance matrix cannot have a negative eigenvalue.
@@ -2525,7 +2657,9 @@ mod tests
         let all_inputs =
             DMatrix::from_fn(25, 4, |i, j| if j < 2 { inputs[(i, j)] } else { categories[(i, j - 2)] });
         let inputs = if name == "Hamming" { all_inputs } else { inputs };
-        let covariance = make_covariance_matrix(&inputs, &inputs, &kernel);
+        let rows = EMatrix::new(inputs);
+        let row = |i: usize| rows.as_inputs().row(i);
+        let covariance = DMatrix::from_fn(25, 25, |i, j| covariance(&kernel, row(i), row(j)));
         let eigenvalues = covariance.symmetric_eigenvalues();
         assert!(eigenvalues.min() > -1e-10 * eigenvalues.max(), "{name}: eigenvalue {}", eigenvalues.min());
     }
@@ -2557,18 +2691,142 @@ mod tests
     #[test]
     fn on_columns_only_uses_the_given_columns()
     {
-        let x1 = RowDVector::from_fn(12, |_, j| j as f64 * 0.1);
-        let x2 = RowDVector::from_fn(12, |_, j| (j * j) as f64 * 0.02);
+        let x1: Vec<_> = (0..12).map(|j| j as f64 * 0.1).collect();
+        let x2: Vec<_> = (0..12).map(|j| (j * j) as f64 * 0.02).collect();
         // With and without an allocation.
         for columns in [vec![3, 1], (1..11).collect::<Vec<_>>()]
         {
-            let select = |x: &RowDVector<f64>| RowDVector::from_fn(columns.len(), |_, j| x[columns[j]]);
+            let select = |x: &[f64]| columns.iter().map(|&j| x[j]).collect::<Vec<_>>();
             let kernel = GaussianArd::new((0..columns.len()).map(|i| 1. + i as f64).collect(), 0.7);
             let on_columns = OnColumns::new(columns.clone(), kernel.clone());
-            assert_eq!(on_columns.kernel(&x1, &x2), kernel.kernel(&select(&x1), &select(&x2)));
-            assert_eq!(on_columns.gradient(&x1, &x2), kernel.gradient(&select(&x1), &select(&x2)));
+            let (y1, y2) = (select(&x1), select(&x2));
+            assert_eq!(on_columns.kernel(&x1, &x2), kernel.kernel(&y1, &y2));
+            assert_eq!(covariance_gradient(&on_columns, &x1, &x2), covariance_gradient(&kernel, &y1, &y2));
         }
         let kernel = Gaussian::new(1.3, 0.7);
         assert_eq!(OnColumns::new(vec![], kernel).kernel(&x1, &x2), kernel.kernel(&x1, &x2));
+    }
+
+    /// The batched functions must give the same results as the other ones.
+    fn check_batch<K: Kernel>(name: &str, kernel: K)
+    {
+        let data = DMatrix::from_fn(9, 2, |i, j| ((i * (7 + 6 * j)) % 9) as f64 / 3. - 1.3);
+        let rows = EMatrix::new(data);
+        let nb_parameters = kernel.nb_parameters();
+        // Also tests a part of the inputs, and no inputs.
+        for start in [0, 4, 9]
+        {
+            let inputs = rows.as_inputs().skip(start);
+            let nb_inputs = inputs.nrows();
+            let x = rows.as_inputs().row(2);
+            let mut covariances = vec![f64::NAN; nb_inputs];
+            kernel.kernel_batch(x, &inputs, &mut covariances);
+            let mut gradients = vec![f64::NAN; nb_inputs * nb_parameters];
+            kernel.gradient_batch(x, &inputs, &mut gradients);
+            for i in 0..nb_inputs
+            {
+                let expected = kernel.kernel(x, inputs.row(i));
+                assert!((covariances[i] - expected).abs() <= 1e-14 * expected.abs(), "{name}: row {i}");
+                let mut gradient = vec![f64::NAN; nb_parameters];
+                kernel.gradient(x, inputs.row(i), &mut gradient);
+                for (p, expected) in gradient.into_iter().enumerate()
+                {
+                    let difference = (gradients[p * nb_inputs + i] - expected).abs();
+                    assert!(difference <= 1e-14 * expected.abs(), "{name}: row {i}, parameter {p}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batches_match_single_computations()
+    {
+        check_batch("Linear", Linear::new(0.7));
+        check_batch("SquaredExp", SquaredExp::new(1.3, -0.7));
+        check_batch("Exponential", Exponential::new(1.3, 0.7));
+        check_batch("Matern1", Matern1::new(-1.3, 0.7));
+        check_batch("Matern2", Matern2::new(1.3, 0.7));
+        check_batch("InverseMultiquadric", InverseMultiquadric::new(1.3, 0.7));
+        check_batch("GaussianArd", GaussianArd::new(vec![1.3, -0.4], 0.7));
+        check_batch("GaussianArd", GaussianArd::new(vec![1.3], 0.7));
+        check_batch("GaussianArd", GaussianArd::new(vec![], 0.7));
+        check_batch("Matern2Ard", Matern2Ard::new(vec![1.3, -0.4], 0.7));
+        check_batch("OnColumns", OnColumns::new(vec![1], Matern2::new(1.3, 0.7)));
+        check_batch("OnColumns", OnColumns::new(vec![], Periodic::new(1.3, 1.7, 0.7)));
+        let (k1, k2) = (KernelArith(GaussianArd::new(vec![1.3, 0.4], 0.7)), KernelArith(Linear::new(0.5)));
+        check_batch("KernelSum", k1.clone() + k2);
+        check_batch("KernelProd", k1.clone() * k2);
+        check_batch("KernelProd", KernelArith(k1 * k2) * KernelArith(Polynomial::new(0.8, 0.6, 2.)));
+    }
+
+    #[test]
+    fn exponential_is_as_precise_as_the_standard_library()
+    {
+        let check = |x: f64| {
+            let (exp, exp_m1) = exp_and_exp_m1(x);
+            assert!((exp - x.exp()).abs() <= 5e-16 * x.exp(), "exp({x:e}): {exp:e}");
+            assert!((exp_m1 - x.exp_m1()).abs() <= 5e-16 * x.exp_m1().abs(), "exp_m1({x:e}): {exp_m1:e}");
+            assert!((-1.0..=0.).contains(&exp_m1), "exp_m1({x:e}): {exp_m1:e}");
+        };
+        for x in [0., -0., -5e-324, -1e-310, -f64::MIN_POSITIVE, -1e-100, -700.]
+        {
+            check(x);
+        }
+        for i in 0..20000
+        {
+            // From -1e-18 to -700.
+            check(-(10f64.powf(-18. + 20.845 * i as f64 / 20000.)));
+        }
+        // The decomposition of x changes at these values.
+        for k in 0..1009
+        {
+            let limit = -(k as f64 + 0.5) * std::f64::consts::LN_2;
+            for x in [limit.next_down(), limit, limit.next_up()]
+            {
+                check(x);
+            }
+        }
+        for x in [-701., -1e300, f64::NEG_INFINITY]
+        {
+            assert!(exp_and_exp_m1(x).0 < 1e-300 && exp_m1_negative(x) == -1., "{x:e}");
+        }
+        assert!(exp_m1_negative(f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn matern_similarities_are_precise()
+    {
+        // Computed with 60 digits.
+        for (x, matern1, matern2) in [(1e-08, -4.999999966666667e-17, -1.6666666666666667e-17),
+                                      (0.001, -4.996667916333403e-07, -1.6666662502221527e-07),
+                                      (0.1, -0.00467884016044447, -0.0016627154336579378),
+                                      (0.3, -0.03693631311376677, -0.014711766493315237),
+                                      (0.499, -0.08990089688555433, -0.03950828252607022),
+                                      (0.5, -0.09020401043104986, -0.03965978878833041),
+                                      (0.51, -0.09325167599347843, -0.04118870931045497),
+                                      (0.8, -0.19120786458900116, -0.09535101891066054),
+                                      (2.0, -0.5939941502901619, -0.4135471059746783),
+                                      (10.0, -0.9995006007726127, -0.9979872697805299),
+                                      (40.0, -0.9999999999999998, -0.9999999999999976),
+                                      (600.0, -1.0, -1.0)]
+        {
+            assert!((matern1_m1(x) / matern1 - 1.).abs() < 1e-14, "Matern1 at {x}: {:e}", matern1_m1(x));
+            assert!((matern2_m1(x) / matern2 - 1.).abs() < 1e-14, "Matern2 at {x}: {:e}", matern2_m1(x));
+        }
+    }
+
+    #[test]
+    fn combined_kernels_can_be_rescaled()
+    {
+        let (x, y) = (vec![0.5, 1.0], vec![1.5, -0.3]);
+        let (scalable, fixed) = (KernelArith(Gaussian::new(1.3, 0.7)), KernelArith(Linear::new(0.5)));
+        let mut product = fixed * scalable;
+        let expected = 3. * covariance(&product, &x, &y);
+        assert!(product.rescale(3.) && (covariance(&product, &x, &y) - expected).abs() < 1e-14);
+        // The kernel is unchanged if a part of the sum cannot be rescaled.
+        let mut sum = scalable + fixed;
+        let parameters = sum.get_parameters();
+        assert!(!sum.rescale(3.));
+        assert_eq!(sum.get_parameters(), parameters);
     }
 }
