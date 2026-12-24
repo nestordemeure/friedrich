@@ -120,6 +120,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcessBuilder<KernelType, Pr
     ///
     /// [`GaussianProcessBuilder::fit_kernel`] uses it as a starting point and modifies it.
     /// If you know the noise and want to keep it, use [`GaussianProcessBuilder::set_sample_noises`].
+    /// With fewer than about 10 samples, the fitted noise and the predicted uncertainty are often too small: give the noise if you know it.
     ///
     /// A noise of zero means that the outputs are exact, the fit does not modify it.
     /// The rounding errors can then be larger than the predicted uncertainty, thus prefer a small noise even for exact outputs.

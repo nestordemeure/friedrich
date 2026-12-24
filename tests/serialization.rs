@@ -149,3 +149,21 @@ fn ignores_the_cholesky_epsilon_of_version_0_6()
     bytes.splice(33..33, 0.001f64.to_le_bytes());
     check(postcard::from_bytes(&bytes).unwrap(), Gaussian::default());
 }
+
+#[test]
+fn a_jitter_on_the_first_sample_is_corrected()
+{
+    // The variance of the kernel is 1e13 times the variance of the noise.
+    let inputs: Vec<_> = (0..10).map(|i| vec![i as f64]).collect();
+    let outputs: Vec<_> = (0..10).map(|i| 1. + (i as f64 * 0.5).sin()).collect();
+    let gp =
+        GaussianProcess::builder(inputs, outputs).set_kernel(Gaussian::new(50., 1e3)).set_noise(1e-5).train();
+    let mut json = serde_json::to_value(&gp).unwrap();
+    let pivot = json.pointer_mut("/covmat_cholesky/chol/0/0").expect("The format of the file changed.");
+    *pivot = (pivot.as_f64().unwrap() * (1. + 1e-4)).into();
+    let loaded: Model<Gaussian> = serde_json::from_value(json).unwrap();
+    let ((mean, variance), (expected, expected_variance)) =
+        (loaded.predict_mean_variance(&vec![4.5]), gp.predict_mean_variance(&vec![4.5]));
+    assert!((mean - expected).abs() < 1e-6 && (variance / expected_variance - 1.).abs() < 1e-3,
+            "{mean} ± {variance}, expected {expected} ± {expected_variance}");
+}

@@ -17,7 +17,7 @@ use nalgebra::{DMatrix, DVector, DVectorView};
 use std::time::Duration;
 
 use super::fitted_prior::FittedPrior;
-use super::GaussianProcess;
+use super::{noise_variance, GaussianProcess};
 use crate::algebra::{inverse_cholesky, output_variance, CholeskyError, OrthonormalBasis};
 use crate::parameters::{kernel::Kernel, prior::Prior};
 
@@ -234,7 +234,7 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
 
     /// Returns the largest variance that is used in the covariance matrix, and its gradient if it is requested.
     ///
-    /// If the constant of the kernel is removed, this is the largest of:
+    /// If the constant of the kernel is removed, this is what is left of it plus the largest of:
     /// - the variances without the constant,
     /// - half of the variances of the difference with the first sample.
     fn largest_variance(&self, with_gradient: bool) -> (f64, Vec<f64>)
@@ -242,7 +242,11 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
         let inputs = self.training_inputs.as_inputs();
         let own_variance = |i: usize| self.kernel.kernel(inputs.row(i), inputs.row(i));
         let has_reduction = self.reduction().nb_steps() > 0;
-        let constant = if has_reduction { 0. } else { self.kernel.constant() };
+        // What is left of the constant once the first sample is known: all of it if this sample is very noisy.
+        let reference_noise = noise_variance(self.noise, &self.sample_noises, 0);
+        let fraction_left =
+            if has_reduction { reference_noise / (self.kernel.constant() + reference_noise) } else { 1. };
+        let constant = fraction_left * self.kernel.constant();
         let mut covariances = vec![0.; inputs.nrows()];
         if has_reduction
         {
@@ -255,7 +259,9 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
                                                    let difference =
                                                        (variance + reference_variance) / 2. - covariance;
                                                    [((constant + variance).abs(), i, false),
-                                                    (if has_reduction { difference } else { 0. }, i, true)]
+                                                    (if has_reduction { constant + difference } else { 0. },
+                                                     i,
+                                                     true)]
                                                });
         let (largest, i, is_difference) = candidates.max_by(|a, b| a.0.total_cmp(&b.0))
                                                     .expect("The training requires at least one sample.");
@@ -269,18 +275,15 @@ impl<KernelType: Kernel, PriorType: Prior> GaussianProcess<KernelType, PriorType
             self.kernel.gradient(inputs.row(i), inputs.row(j), gradient.as_mut_slice());
             gradient
         };
+        let mut constant_gradient = DVector::zeros(self.kernel.nb_parameters());
+        self.kernel.constant_gradient(constant_gradient.as_mut_slice());
+        constant_gradient *= fraction_left * fraction_left;
         if is_difference
         {
-            let result = (gradient(i, i) + gradient(0, 0)) / 2. - gradient(0, i);
+            let result = (gradient(i, i) + gradient(0, 0)) / 2. - gradient(0, i) + constant_gradient;
             return (largest, result.as_slice().to_vec());
         }
-        let mut result = gradient(i, i);
-        if !has_reduction
-        {
-            let mut constant_gradient = DVector::zeros(self.kernel.nb_parameters());
-            self.kernel.constant_gradient(constant_gradient.as_mut_slice());
-            result += constant_gradient;
-        }
+        let mut result = gradient(i, i) + constant_gradient;
         result *= (constant + own_variance(i)).signum();
         (largest, result.as_slice().to_vec())
     }
@@ -615,6 +618,27 @@ mod tests
                 gp.covmat_cholesky = gp.make_cholesky().unwrap();
                 assert!(gp.fit_likelihood(basis.as_ref()) < best, "fitted {is_prior_fitted}, scale {scale}");
             }
+        }
+    }
+
+    #[test]
+    fn minimum_noise_changes_smoothly_with_the_kernel()
+    {
+        use crate::parameters::kernel::{Constant, KernelArith, Linear};
+        // The constant is removed from the covariance only if it is large enough.
+        let inputs: Vec<_> = (0..9).map(|i| vec![i as f64 / 4. - 1.]).collect();
+        let outputs = vec![1.; 9];
+        let mut previous: Option<f64> = None;
+        for i in 0..200
+        {
+            let kernel = KernelArith(Constant::new(1e-3 * 1.1f64.powi(i))) + KernelArith(Linear::new(0.));
+            let gp = GaussianProcess::builder(inputs.clone(), outputs.clone()).set_kernel(kernel)
+                                                                              .set_noise(0.1)
+                                                                              .train();
+            let minimum = gp.minimum_noise();
+            let ratio = previous.map_or(1., |previous| minimum / previous);
+            assert!((0.5..2.).contains(&ratio), "minimum noise multiplied by {ratio} at step {i}");
+            previous = Some(minimum);
         }
     }
 }

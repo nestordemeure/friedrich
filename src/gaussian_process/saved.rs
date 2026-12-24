@@ -63,6 +63,13 @@ impl<KernelType: Kernel, PriorType: Prior> TryFrom<SavedGaussianProcess<KernelTy
                                        reference_covariances: DVector::zeros(0),
                                        is_prior_fitted: saved.is_prior_fitted,
                                        fitted_prior: None };
+        // A jitter on the first sample is not compatible with `Reduction`.
+        let variance = gp.reduction().standard_deviation().powi(2);
+        let first_pivot = gp.covmat_cholesky.l_dirty()[(0, 0)].powi(2);
+        if gp.reduction().nb_steps() > 0 && (first_pivot - variance).abs() > 1e-14 * variance
+        {
+            gp.covmat_cholesky = gp.make_cholesky().map_err(|_| "the covariance matrix is not valid")?;
+        }
         // Computes the values that are not in the file.
         gp.update_weights();
         let basis = gp.prior_basis().map_err(|_| "the functions of the prior are not finite")?;

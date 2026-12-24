@@ -3,7 +3,9 @@ use crate::parameters::kernel::Kernel;
 use nalgebra::{DMatrix, DVector, RowDVector};
 
 /// Largest variance that a kernel can have without its constant, as a fraction of the constant.
-const MAXIMUM_REST_RATIO: f64 = 1e-3;
+///
+/// The minimum of the noise changes when the reduction stops, a smaller ratio gives a large change that blocks the fit.
+const MAXIMUM_REST_RATIO: f64 = 1.;
 
 /// First step of the Cholesky decomposition of the training covariance, computed without its rounding errors.
 ///
@@ -15,7 +17,7 @@ const MAXIMUM_REST_RATIO: f64 = 1e-3;
 ///
 /// Nothing is removed if:
 /// - the kernel does not have a constant,
-/// - the variances are not small once the constant is removed, such as the ones of a linear kernel far from zero: their rounding errors would replace the ones of the constant,
+/// - the variances are larger than the constant once it is removed, such as the ones of a linear kernel far from zero: their rounding errors would replace the ones of the constant,
 /// - the reference does not have a noise, as it would give an infinite weight to the samples that have the same input.
 pub struct Reduction<'a, K: Kernel>
 {

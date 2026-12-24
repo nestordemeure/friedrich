@@ -36,6 +36,8 @@
 //! - the length scale `ls` is the distance over which the outputs change, in the unit of the inputs,
 //! - the amplitude `ampl` is the variance of the function, in the unit of the outputs *squared*: use `9.` for variations of about `3.` around the prior. The noise is a standard deviation, it is not squared.
 //!
+//! The covariance of two inputs is `kernel.constant() + kernel.kernel(x, y)`, see [`Kernel::constant`].
+//!
 //! Use [`KernelArith`] to add and multiply kernels, and [`OnColumns`] to apply a kernel to some of the inputs.
 //!
 //! To learn more about the properties of the provided kernels, we recommend the [Usual covariance functions](https://en.wikipedia.org/wiki/Gaussian_process#Usual_covariance_functions) section of Wikipedia and the [kernel functions for machine learning applications](http://crsouza.com/2010/03/17/kernel-functions-for-machine-learning-applications/#kernel_functions) article.
@@ -225,7 +227,7 @@
 //! The rest must be computed without the constant: `A * (-d).exp() - A` has already lost the digits, and brings nothing.
 //! If your kernel has no such constant, do not implement these functions. In particular:
 //!
-//! - The constant must be close to the variance of the kernel, `kernel(x,x)` is then almost zero. Otherwise it is not removed, and the precision is the usual one.
+//! - The constant must be close to the variance of the kernel, `kernel(x,x)` is then almost zero. If `kernel(x,x)` is larger than the constant, it is not removed and the precision is the usual one.
 //! - It has no effect if the noise is zero.
 //! - A kernel that uses another kernel must also use its constant: the covariance is always the sum of `constant` and `kernel`.
 //!

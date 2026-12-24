@@ -2191,3 +2191,22 @@ fn missing_outputs_are_reported()
 {
     GaussianProcess::builder(vec![vec![0.], vec![1.]], vec![1.]).train();
 }
+
+#[test]
+fn a_huge_noise_can_hide_the_first_sample()
+{
+    let inputs: Vec<_> = (0..30).map(|i| vec![0.2 * i as f64]).collect();
+    let mut outputs: Vec<_> =
+        (0..30).map(|i| 10. + 3. * (0.2 * i as f64).sin() + 1e-3 * (i as f64 * 7.3).sin()).collect();
+    let mut noises = vec![0.; 30];
+    outputs[0] = 1e8;
+    noises[0] = 1e8;
+    let gp = GaussianProcess::builder(inputs, outputs).set_noise(0.1)
+                                                      .set_sample_noises(&noises)
+                                                      .fit_kernel()
+                                                      .fit_prior()
+                                                      .train();
+    assert!(gp.noise() < 2e-3, "noise: {}", gp.noise());
+    let error = gp.predict(&vec![2.51]) - 10. - 3. * 2.51f64.sin();
+    assert!(error.abs() < 2e-3, "error: {error}");
+}
